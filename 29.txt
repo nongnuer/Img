@@ -1,0 +1,2604 @@
+--------------------------------------------------
+-- shop
+-- StarterPlayerScripts.shop
+--------------------------------------------------
+--------------------------------------------------
+-- SERVICES
+--------------------------------------------------
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Players = game:GetService("Players")
+
+local player = Players.LocalPlayer
+local PlayerGui = player:WaitForChild("PlayerGui")
+
+--------------------------------------------------
+-- MODULES & REMOTES
+--------------------------------------------------
+local Remote = ReplicatedStorage
+	:WaitForChild("Remote")
+	:WaitForChild("Ui2 Crafting")
+	:WaitForChild("UiEvent")
+
+local OpenShopRemote = ReplicatedStorage
+	:WaitForChild("Remote")
+	:WaitForChild("Ui")
+	:WaitForChild("UiEvent")
+
+local ItemsModule = require(
+	ReplicatedStorage:WaitForChild("ItemsModule")
+)
+
+local ResponsiveUI = require(
+	ReplicatedStorage:WaitForChild("ResponsiveUI")
+)
+
+--------------------------------------------------
+-- VARIABLES
+--------------------------------------------------
+local Screen = nil
+local Handle = nil
+
+local Scrolling = nil
+local StatsText = nil
+
+local ItemButtons = {}
+local Selection = nil
+
+local function GetItemsTable()
+
+	if typeof(ItemsModule.Items) == "table" then
+		return ItemsModule.Items
+	end
+
+	return ItemsModule
+
+end
+
+local function GetItemConfig(ItemName)
+
+	return GetItemsTable()[ItemName]
+
+end
+
+--------------------------------------------------
+-- GET PLAYER CASH
+--------------------------------------------------
+local function GetCash()
+
+	local Leaderstats = player:FindFirstChild("leaderstats")
+
+	if not Leaderstats then
+		return 0
+	end
+
+	local Cash = Leaderstats:FindFirstChild("Cash")
+
+	return Cash and Cash.Value or 0
+end
+
+--------------------------------------------------
+-- GET SHOP ITEMS
+--------------------------------------------------
+local function GetShopItems()
+
+	local ShopItems = {}
+
+	for ItemName, ModuleItem in pairs(GetItemsTable()) do
+
+		if tonumber(ModuleItem.price) and ModuleItem.price > 0 then
+			table.insert(ShopItems, {
+				Name = ItemName,
+				Img = ModuleItem.Img,
+				Price = ModuleItem.price,
+			})
+		end
+	end
+
+	table.sort(ShopItems, function(a, b)
+		return a.Name < b.Name
+	end)
+
+	return ShopItems
+end
+
+--------------------------------------------------
+-- UPDATE SELECTION
+--------------------------------------------------
+local function SelectItem(Button)
+
+	local ItemName = Button.Name
+	local ModuleItem = GetItemConfig(ItemName)
+
+	if not ModuleItem then
+		return
+	end
+
+	Selection = ItemName
+
+	-- รูปไอเทม
+	Handle.Img.ImageLabel.Image =
+		"rbxassetid://" .. tostring(ModuleItem.Img or "0")
+
+	-- ชื่อไอเทม
+	local NameText = StatsText:FindFirstChild("NameText")
+
+	if NameText then
+		NameText.Text = ItemName
+	end
+
+	-- ราคา
+	local Price = tonumber(ModuleItem.price) or 0
+
+	local Cash = GetCash()
+
+	local DisplayLabel =
+		StatsText:FindFirstChild("TextLabel")
+		or StatsText:FindFirstChild("Description")
+
+	if DisplayLabel then
+
+		DisplayLabel.Text = string.format(
+			"◆ %d\n◈ %d",
+			Price,
+			Cash
+		)
+
+		DisplayLabel.TextColor3 = Color3.fromRGB(0, 0, 0)
+	end
+
+	print("เลือกสินค้า:", ItemName)
+	print("ราคา:", Price)
+end
+
+--------------------------------------------------
+-- CREATE ITEM BUTTON
+--------------------------------------------------
+local function CreateImgButton(Name, Img, Price)
+
+	local BackgroundButton = Instance.new("ImageButton")
+
+	BackgroundButton.Name = Name .. "_Background"
+	BackgroundButton.Image = "rbxassetid://88473810528545"
+	BackgroundButton.BackgroundTransparency = 1
+	BackgroundButton.ResampleMode = Enum.ResamplerMode.Pixelated
+	BackgroundButton.AutoButtonColor = true
+	BackgroundButton.ZIndex = 2
+	BackgroundButton.Parent = Scrolling
+
+	-- Item Image
+	local Button = Instance.new("ImageLabel")
+
+	Button.Name = Name
+	Button.Image = "rbxassetid://" .. tostring(Img or "0")
+	Button.BackgroundTransparency = 1
+	Button.ScaleType = Enum.ScaleType.Fit
+	Button.AnchorPoint = Vector2.new(0.5, 0.5)
+	Button.Position = UDim2.fromScale(0.5, 0.43)
+	Button.Size = UDim2.fromScale(0.65, 0.65)
+	Button.ZIndex = 3
+	Button.Parent = BackgroundButton
+
+	-- Responsive UI
+	ResponsiveUI.register(BackgroundButton, {
+
+		mobile = {
+			size = UDim2.new(0.28, 0, 0.22, 0)
+		},
+
+		tablet = {
+			size = UDim2.new(0.3, 0, 0.15, 0)
+		},
+
+		desktop = {
+			size = UDim2.new(0.25, 0, 0.15, 0)
+		},
+	})
+
+	-- Price Text
+	local PriceText = Instance.new("TextLabel")
+
+	PriceText.Name = "Price"
+	PriceText.Size = UDim2.new(1, 0, 0.25, 0)
+	PriceText.Position = UDim2.new(0, 0, 0.75, 0)
+	PriceText.BackgroundTransparency = 1
+	PriceText.Text = "◆ " .. tostring(Price)
+	PriceText.TextColor3 = Color3.fromRGB(0, 0, 0)
+	PriceText.TextScaled = true
+	PriceText.Font = Enum.Font.GothamBold
+	PriceText.ZIndex = 4
+	PriceText.Parent = BackgroundButton
+
+	ItemButtons[Name] = Button
+
+	-- Click
+	BackgroundButton.Activated:Connect(function()
+
+		if ItemButtons[Name] ~= Button then
+			return
+		end
+
+		SelectItem(Button)
+	end)
+end
+
+--------------------------------------------------
+-- REFRESH SHOP
+--------------------------------------------------
+local function RefreshShop()
+
+	if not Scrolling then
+		return
+	end
+
+	-- Clear Old Items
+	for _, Child in ipairs(Scrolling:GetChildren()) do
+
+		if Child:IsA("ImageButton") then
+			Child:Destroy()
+		end
+	end
+
+	table.clear(ItemButtons)
+
+	Selection = nil
+
+	Handle.Img.ImageLabel.Image = "rbxassetid://0"
+
+	local NameText = StatsText:FindFirstChild("NameText")
+
+	if NameText then
+		NameText.Text = ""
+	end
+
+	local DisplayLabel =
+		StatsText:FindFirstChild("TextLabel")
+		or StatsText:FindFirstChild("Description")
+
+	if DisplayLabel then
+		DisplayLabel.Text = ""
+	end
+
+	-- Create Items
+	for _, Item in ipairs(GetShopItems()) do
+
+		CreateImgButton(
+			Item.Name,
+			Item.Img,
+			Item.Price
+		)
+	end
+
+	print("Shop Refreshed")
+end
+
+--------------------------------------------------
+-- BUY BUTTON
+--------------------------------------------------
+local function ConnectBuyButton()
+
+	local BuyButton = StatsText:WaitForChild("TextButton")
+	
+	BuyButton.Activated:Connect(function()
+
+		print("กดปุ่ม Buy")
+
+		if not Selection then
+			warn("ยังไม่ได้เลือกสินค้า")
+			return
+		end
+
+		local SelectedItem = GetItemConfig(Selection)
+
+		if not SelectedItem then
+			warn("ไม่พบสินค้า")
+			return
+		end
+
+		local Price = tonumber(SelectedItem.price) or 0
+
+		if Price <= 0 then
+			warn("สินค้านี้ไม่มีราคา")
+			return
+		end
+
+		if GetCash() < Price then
+			warn("เงินไม่เพียงพอ")
+			return
+		end
+
+		print("ส่งคำสั่งซื้อ:", Selection)
+		print("ราคา:", Price)
+
+		-- ส่งให้ Server ตรวจสอบและซื้อสินค้า
+		Remote:FireServer("Buy", Selection)
+	end)
+end
+
+--------------------------------------------------
+-- UI VISIBILITY
+--------------------------------------------------
+local function SetShopVisible(Visible)
+
+	if not Screen then
+		return
+	end
+
+	Screen.Enabled = Visible
+
+	if not Visible then
+
+		Selection = nil
+
+		Handle.Img.ImageLabel.Image = "rbxassetid://0"
+
+		local NameText = StatsText:FindFirstChild("NameText")
+
+		if NameText then
+			NameText.Text = ""
+		end
+
+		local DisplayLabel =
+			StatsText:FindFirstChild("TextLabel")
+			or StatsText:FindFirstChild("Description")
+
+		if DisplayLabel then
+			DisplayLabel.Text = ""
+		end
+
+		for _, Button in pairs(ItemButtons) do
+
+			if Button and Button.Parent then
+
+				local Stroke = Button.Parent:FindFirstChild("SelectionStroke")
+
+				if Stroke then
+					Stroke.Enabled = false
+				end
+			end
+		end
+	end
+end
+
+
+-- ==================================================
+-- AUTO CLOSE SHOP WHEN WALKING
+-- ==================================================
+
+local RunService = game:GetService("RunService")
+
+local ShopMoveConnection = nil
+local MOVE_THRESHOLD = 0.05
+
+local function ConnectShopMovementClose()
+
+	if ShopMoveConnection then
+		ShopMoveConnection:Disconnect()
+		ShopMoveConnection = nil
+	end
+
+	local Character = player.Character
+	if not Character then return end
+
+	local Humanoid = Character:WaitForChild("Humanoid")
+
+	ShopMoveConnection = RunService.RenderStepped:Connect(function()
+
+		if not Screen or not Screen.Enabled then
+			return
+		end
+
+		if Humanoid.Health <= 0 then
+			SetShopVisible(false)
+			return
+		end
+
+		if Humanoid.MoveDirection.Magnitude > MOVE_THRESHOLD then
+			SetShopVisible(false)
+		end
+
+	end)
+end
+
+ConnectShopMovementClose()
+
+player.CharacterAdded:Connect(function()
+	task.wait(1)
+	ConnectShopMovementClose()
+end)
+
+
+--------------------------------------------------
+-- OPEN SHOP
+--------------------------------------------------
+local function OpenShop(Toggle)
+
+	if Toggle == nil then
+		Toggle = not (Screen and Screen.Parent and Screen.Enabled)
+	end
+
+	-- Close
+	if Toggle == false then
+
+		if Screen and Screen.Parent then
+			SetShopVisible(false)
+		end
+
+		return
+	end
+
+	-- Already Created
+	if Screen and Screen.Parent then
+
+		Screen.Enabled = true
+		SetShopVisible(true)
+
+		RefreshShop()
+
+		return
+	end
+
+	-- Clone UI
+	local UIFolder = ReplicatedStorage:WaitForChild("UI")
+	local ScreenTemplate = UIFolder:WaitForChild("Shop")
+
+	ScreenTemplate.ResetOnSpawn = false
+
+	Screen = ScreenTemplate:Clone()
+	Screen.Name = "Shop"
+	Screen.ResetOnSpawn = false
+	Screen.Enabled = true
+	Screen.Parent = PlayerGui
+	-- Black Text Theme
+	for _, Object in ipairs(Screen:GetDescendants()) do
+
+		if Object:IsA("TextLabel")
+			or Object:IsA("TextButton")
+			or Object:IsA("TextBox") then
+
+			Object.TextColor3 = Color3.fromRGB(0, 0, 0)
+
+		end
+	end
+
+	Handle = Screen:WaitForChild("Handle")
+
+	-- UI REFERENCES
+	Scrolling = Handle.Selection:WaitForChild("ScrollingFrame")
+	StatsText = Handle:WaitForChild("StatsText")
+
+	-- Reset
+	ItemButtons = {}
+	Selection = nil
+
+	-- Buy Button
+	ConnectBuyButton()
+
+	-- Initialize
+	RefreshShop()
+
+	print("Shop Opened")
+end
+
+--------------------------------------------------
+-- CASH UPDATE
+--------------------------------------------------
+local function ConnectCashUpdate()
+
+	local Leaderstats = player:WaitForChild("leaderstats")
+	local Cash = Leaderstats:WaitForChild("Cash")
+
+	Cash.Changed:Connect(function()
+
+		if Selection and Screen and Screen.Enabled then
+
+			local ModuleItem = GetItemConfig(Selection)
+
+			if ModuleItem then
+
+				local DisplayLabel =
+					StatsText:FindFirstChild("TextLabel")
+					or StatsText:FindFirstChild("Description")
+
+				if DisplayLabel then
+
+					DisplayLabel.Text = string.format(
+						"◆ %d\n◈ %d",
+						tonumber(ModuleItem.price) or 0,
+						Cash.Value
+					)
+
+					DisplayLabel.TextColor3 = Color3.fromRGB(0, 0, 0)
+				end
+			end
+		end
+	end)
+end
+
+ConnectCashUpdate()
+
+--------------------------------------------------
+-- REMOTE EVENTS
+--------------------------------------------------
+OpenShopRemote.OnClientEvent:Connect(function(Data, Message)
+
+	if Data == "Open Shop" then
+
+		OpenShop(true)
+		return
+
+	elseif Data == "Close Shop" then
+
+		OpenShop(false)
+		return
+
+	end
+
+end)
+
+Remote.OnClientEvent:Connect(function(Data, Message)
+
+	if Message == "BuyResult" then
+
+		if Data == true then
+			print("ซื้อสินค้าสำเร็จ")
+		else
+			warn("ซื้อสินค้าไม่สำเร็จ:", Data)
+		end
+
+	end
+
+end)
+
+
+--------------------------------------------------
+-- InventoryUi
+-- ServerScriptService.InventoryUi
+--------------------------------------------------
+
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ServerScriptService = game:GetService("ServerScriptService")
+local ServerStorage = game:GetService("ServerStorage")
+
+local Remote = ReplicatedStorage.Remote.Ui.UiEvent
+local ItemsModule = require(ReplicatedStorage.ItemsModule)
+
+local ToolsFolder = ReplicatedStorage.Tools
+
+local DropmentFolder = ReplicatedStorage:WaitForChild("Dropment")
+
+local InventoryFolder = ServerScriptService
+	:WaitForChild("Invetory")
+	:WaitForChild("Invetory_player")
+
+local InventoryModule = require(
+	ServerScriptService.Modules.InventoryModule
+)
+
+--------------------------------------------------
+-- SHARED DROP SYSTEM
+--------------------------------------------------
+
+local HttpService = game:GetService("HttpService")
+
+local RemoteRoot = ReplicatedStorage:WaitForChild("Remote")
+
+--------------------------------------------------
+-- SHOP REMOTE
+-- ใช้ Remote เดียวกับ Local Shop:
+-- ReplicatedStorage.Remote["Ui2 Crafting"].UiEvent
+--------------------------------------------------
+
+local ShopRemoteFolder = RemoteRoot:FindFirstChild("Ui2 Crafting")
+
+if not ShopRemoteFolder then
+	ShopRemoteFolder = Instance.new("Folder")
+	ShopRemoteFolder.Name = "Ui2 Crafting"
+	ShopRemoteFolder.Parent = RemoteRoot
+elseif not ShopRemoteFolder:IsA("Folder") then
+	ShopRemoteFolder:Destroy()
+	ShopRemoteFolder = Instance.new("Folder")
+	ShopRemoteFolder.Name = "Ui2 Crafting"
+	ShopRemoteFolder.Parent = RemoteRoot
+end
+
+local ShopRemote = ShopRemoteFolder:FindFirstChild("UiEvent")
+
+if ShopRemote and not ShopRemote:IsA("RemoteEvent") then
+	ShopRemote:Destroy()
+	ShopRemote = nil
+end
+
+if not ShopRemote then
+	ShopRemote = Instance.new("RemoteEvent")
+	ShopRemote.Name = "UiEvent"
+	ShopRemote.Parent = ShopRemoteFolder
+end
+
+local InventoryRemoteFolder = RemoteRoot:FindFirstChild("Inventory")
+
+if not InventoryRemoteFolder then
+	InventoryRemoteFolder = Instance.new("Folder")
+	InventoryRemoteFolder.Name = "Inventory"
+	InventoryRemoteFolder.Parent = RemoteRoot
+end
+
+local SharedDropRemote = InventoryRemoteFolder:FindFirstChild("SharedDrop")
+
+if not SharedDropRemote then
+	SharedDropRemote = Instance.new("RemoteEvent")
+	SharedDropRemote.Name = "SharedDrop"
+	SharedDropRemote.Parent = InventoryRemoteFolder
+end
+
+-- ข้อมูล Drop จริงทั้งหมดอยู่บน Server
+local SharedDrops = {}
+
+local SharedPickupCooldown = {}
+
+-- Shop purchase protection
+local ShopPurchaseCooldown = {}
+local ShopPurchaseBusy = {}
+
+local SHOP_PURCHASE_COOLDOWN = 0.25
+
+local PICKUP_DISTANCE = 12
+
+
+local MAX_CAPACITY = 200
+local ITEM_CAPACITY = 10
+
+local function GetItemsTable()
+	if typeof(ItemsModule) == "table"
+		and typeof(ItemsModule.Items) == "table" then
+
+		return ItemsModule.Items
+	end
+
+	return ItemsModule
+end
+
+local function GetItemConfig(ItemName)
+
+	local ItemsTable = GetItemsTable()
+
+	if typeof(ItemsTable) ~= "table" then
+		return nil
+	end
+
+	for Key, Data in pairs(ItemsTable) do
+
+		if typeof(Data) == "table" then
+
+			if Key == ItemName or Data.Name == ItemName then
+				return Data
+			end
+
+		end
+	end
+
+	return nil
+end
+
+local function GetDropTemplate(ItemName)
+
+	local TypeFolder = DropmentFolder:FindFirstChild(ItemName)
+
+	if not TypeFolder then
+		return nil, nil
+	end
+
+	-- กรณีมี Model หรือ Part อยู่ตรง ๆ
+	if TypeFolder:IsA("Model") or TypeFolder:IsA("BasePart") then
+		return TypeFolder, nil
+	end
+
+	local Templates = {}
+
+	for _, Folder in ipairs(TypeFolder:GetChildren()) do
+
+		if Folder:IsA("Model") or Folder:IsA("BasePart") then
+
+			table.insert(Templates, {
+				Template = Folder,
+				Texture = nil
+			})
+
+		elseif Folder:IsA("Folder") then
+
+			for _, Object in ipairs(Folder:GetChildren()) do
+
+				if Object:IsA("Model") or Object:IsA("BasePart") then
+
+					table.insert(Templates, {
+						Template = Object,
+						Texture = Folder.Name
+					})
+
+				end
+
+			end
+		end
+	end
+
+	if #Templates == 0 then
+		return nil, nil
+	end
+
+	local Selected = Templates[math.random(1, #Templates)]
+
+	return Selected.Template, Selected.Texture
+end
+
+--------------------------------------------------
+-- GET DROP TEMPLATE PATH
+--------------------------------------------------
+
+local function GetDropTemplatePath(Template)
+
+	local Path = {}
+	local Current = Template
+
+	while Current and Current ~= DropmentFolder do
+
+		table.insert(Path, 1, Current.Name)
+
+		Current = Current.Parent
+	end
+
+	if Current ~= DropmentFolder or #Path == 0 then
+		return nil
+	end
+
+	return Path
+end
+
+--------------------------------------------------
+-- CREATE SHARED DROP
+--------------------------------------------------
+
+local function CreateSharedDrop(
+	Template,
+	ItemName,
+	Position,
+	YawAngle,
+	Amount,
+	Texture
+)
+
+	if not Template
+		or not (
+			Template:IsA("Model")
+				or Template:IsA("BasePart")
+		) then
+
+		return nil
+	end
+
+	if not Template:IsDescendantOf(DropmentFolder) then
+		return nil
+	end
+
+	if typeof(ItemName) ~= "string"
+		or typeof(Position) ~= "Vector3" then
+
+		return nil
+	end
+
+	Amount = Amount or 1
+	YawAngle = YawAngle or 0
+
+	if typeof(Amount) ~= "number"
+		or Amount ~= Amount
+		or Amount == math.huge
+		or Amount == -math.huge
+		or Amount <= 0 then
+
+		return nil
+	end
+
+	if typeof(YawAngle) ~= "number"
+		or YawAngle ~= YawAngle
+		or YawAngle == math.huge
+		or YawAngle == -math.huge then
+
+		return nil
+	end
+
+	local TemplatePath = GetDropTemplatePath(Template)
+
+	if not TemplatePath then
+		return nil
+	end
+
+	local DropId = HttpService:GenerateGUID(false)
+
+	local Data = {
+
+		Id = DropId,
+
+		ItemName = ItemName,
+
+		TemplatePath = TemplatePath,
+
+		Position = Position,
+
+		YawAngle = YawAngle,
+
+		Amount = math.floor(Amount),
+
+		Texture = Texture
+
+	}
+
+	if Data.Amount <= 0 then
+		return nil
+	end
+
+	--------------------------------------------------
+	-- SAVE SERVER DATA
+	--------------------------------------------------
+
+	SharedDrops[DropId] = {
+
+		Data = Data,
+
+		Locked = false
+
+	}
+
+	--------------------------------------------------
+	-- SEND TO EVERY CLIENT
+	--------------------------------------------------
+
+	SharedDropRemote:FireAllClients(
+		"Spawn",
+		Data
+	)
+
+	return DropId
+end
+
+--------------------------------------------------
+-- REMOVE SHARED DROP
+--------------------------------------------------
+
+local function RemoveSharedDrop(DropId)
+
+	if not SharedDrops[DropId] then
+		return
+	end
+
+	SharedDrops[DropId] = nil
+
+	SharedDropRemote:FireAllClients(
+		"Remove",
+		DropId
+	)
+end
+
+--------------------------------------------------
+-- SERVER DROP BRIDGE
+-- ให้ Server Script อื่นสร้าง Drop ผ่านระบบกลาง
+--------------------------------------------------
+
+local CreateSharedDropBridge = ServerStorage:FindFirstChild(
+	"CreateSharedDropBridge"
+)
+
+if CreateSharedDropBridge
+	and not CreateSharedDropBridge:IsA("BindableFunction") then
+
+	CreateSharedDropBridge:Destroy()
+	CreateSharedDropBridge = nil
+end
+
+if not CreateSharedDropBridge then
+
+	CreateSharedDropBridge = Instance.new("BindableFunction")
+	CreateSharedDropBridge.Name = "CreateSharedDropBridge"
+
+end
+
+CreateSharedDropBridge.OnInvoke = function(
+	Template,
+	ItemName,
+	Position,
+	YawAngle,
+	Amount,
+	Texture
+)
+
+	return CreateSharedDrop(
+		Template,
+		ItemName,
+		Position,
+		YawAngle,
+		Amount,
+		Texture
+	)
+
+end
+
+CreateSharedDropBridge.Parent = ServerStorage
+
+local function IsItem(ItemName)
+	local Data = GetItemConfig(ItemName)
+	return Data ~= nil and Data.Item == true
+end
+
+-- ========================================
+-- INVENTORY CAPACITY
+-- ========================================
+
+local function GetInventoryCount(player)
+
+	local Total = 0
+
+	-- ========================================
+	-- 1. INVENTORY PLAYER
+	-- ========================================
+
+	local Inventory = InventoryFolder:FindFirstChild(
+		tostring(player.UserId)
+	)
+
+	if Inventory then
+
+		for _, Item in ipairs(Inventory:GetChildren()) do
+
+			if not Item:IsA("IntValue") then
+				continue
+			end
+
+			local Amount = math.max(0, Item.Value)
+
+			local UnitCapacity = IsItem(Item.Name)
+				and ITEM_CAPACITY
+				or 1
+
+			Total += Amount * UnitCapacity
+
+		end
+	end
+
+	-- ========================================
+	-- 2. BACKPACK & CHARACTER
+	-- ========================================
+
+	local CountedTools = {}
+
+	local function CountTools(Container)
+
+		if not Container then return end
+
+		for _, Tool in ipairs(Container:GetChildren()) do
+
+			if not Tool:IsA("Tool") then
+				continue
+			end
+
+			if CountedTools[Tool] then
+				continue
+			end
+
+			CountedTools[Tool] = true
+
+			-- Tool ที่ไม่ใช่ Item ไม่ใช้พื้นที่
+			if not IsItem(Tool.Name) then
+				continue
+			end
+
+			local Amount = Tool:FindFirstChild("Amout", true)
+
+			local Count = 1
+
+			if Amount and Amount:IsA("IntValue") then
+				Count = math.max(0, Amount.Value)
+			end
+
+			Total += Count * ITEM_CAPACITY
+
+		end
+	end
+
+	CountTools(player:FindFirstChildOfClass("Backpack"))
+	CountTools(player.Character)
+
+	return Total
+end
+
+--------------------------------------------------
+-- GET MAX PICKUP AMOUNT
+--------------------------------------------------
+
+local function GetMaxPickupAmount(player, ItemName)
+
+	local UsedCapacity = GetInventoryCount(player)
+
+	local UnitCapacity = IsItem(ItemName)
+		and ITEM_CAPACITY
+		or 1
+
+	local FreeCapacity = math.max(
+		0,
+		MAX_CAPACITY - UsedCapacity
+	)
+
+	local MaxAmount = math.floor(
+		FreeCapacity / UnitCapacity
+	)
+
+	print(
+		"[PICKUP CAPACITY]",
+		"Item:", ItemName,
+		"Used:", UsedCapacity,
+		"Free:", FreeCapacity,
+		"Unit:", UnitCapacity,
+		"CanPickup:", MaxAmount
+	)
+
+	return MaxAmount
+end
+
+local function UpdateInventoryCount(player)
+
+	local Total = GetInventoryCount(player)
+	player:SetAttribute("UsedCapacity", Total)
+
+	Remote:FireClient(
+		player,
+		Total,
+		"InventoryCount",
+		MAX_CAPACITY
+	)
+end
+
+-- ========================================
+-- REFRESH INVENTORY
+-- ========================================
+
+local function SetupInventory(player)
+	local Inventory = InventoryFolder:WaitForChild(
+		tostring(player.UserId), 10
+	)
+
+	if not Inventory then
+		warn("ไม่พบ Inventory:", player.Name)
+		return
+	end
+
+	local function RefreshInventory()
+		local InvTable = {}
+
+		for _, Item in ipairs(Inventory:GetChildren()) do
+			if Item:IsA("IntValue") then
+				table.insert(InvTable, {
+					Name = Item.Name,
+					Amout = Item.Value
+				})
+			end
+		end
+
+		UpdateInventoryCount(player)
+		Remote:FireClient(player, InvTable, "Refresh")
+	end
+
+	local function ConnectItem(Item)
+		if not Item:IsA("IntValue") then
+			return
+		end
+
+		Item:GetPropertyChangedSignal("Value"):Connect(function()
+			RefreshInventory()
+		end)
+	end
+
+
+	local function WatchTools(Container)
+
+		if not Container then return end
+
+		local WatchedTools = {}
+		local WatchedAmounts = {}
+
+		local function WatchTool(Tool)
+
+			if not Tool:IsA("Tool") then return end
+			if WatchedTools[Tool] then return end
+
+			WatchedTools[Tool] = true
+
+			local function ConnectAmount(Amount)
+
+				if Amount.Name ~= "Amout"
+					or not Amount:IsA("IntValue") then
+					return
+				end
+
+				if WatchedAmounts[Amount] then return end
+				WatchedAmounts[Amount] = true
+
+				Amount:GetPropertyChangedSignal("Value"):Connect(function()
+					UpdateInventoryCount(player)
+				end)
+
+				UpdateInventoryCount(player)
+			end
+
+			local Amount = Tool:FindFirstChild("Amout", true)
+
+			if Amount then
+				ConnectAmount(Amount)
+			end
+
+			Tool.DescendantAdded:Connect(function(Child)
+
+				if Child.Name == "Amout" then
+					ConnectAmount(Child)
+				end
+
+			end)
+		end
+
+		-- ตรวจ Tool ที่มีอยู่แล้ว
+		for _, Tool in ipairs(Container:GetChildren()) do
+			WatchTool(Tool)
+		end
+
+		-- ตรวจ Tool ที่เพิ่มเข้ามา
+		Container.ChildAdded:Connect(function(Tool)
+
+			if Tool:IsA("Tool") then
+				WatchTool(Tool)
+
+				task.defer(function()
+					UpdateInventoryCount(player)
+				end)
+			end
+
+		end)
+
+		-- ตรวจ Tool ที่ถูก Drop หรือย้ายออก
+		Container.ChildRemoved:Connect(function(Tool)
+
+			if Tool:IsA("Tool") then
+
+				task.defer(function()
+					UpdateInventoryCount(player)
+				end)
+
+			end
+
+		end)
+	end
+
+
+	-- เชื่อมไอเทมที่มีอยู่แล้ว
+	for _, Item in ipairs(Inventory:GetChildren()) do
+		ConnectItem(Item)
+	end
+
+	-- เชื่อมไอเทมที่เพิ่มภายหลัง
+	Inventory.ChildAdded:Connect(function(Item)
+		ConnectItem(Item)
+		RefreshInventory()
+
+	end)
+
+	Inventory.ChildRemoved:Connect(function()
+		RefreshInventory()
+	end)
+
+	-- ติดตาม Backpack
+	WatchTools(player:WaitForChild("Backpack"))
+
+	-- ติดตาม Character
+	if player.Character then
+		WatchTools(player.Character)
+	end
+
+	player.CharacterAdded:Connect(function(Character)
+		WatchTools(Character)
+		UpdateInventoryCount(player)
+	end)
+
+	RefreshInventory()
+end
+
+Players.PlayerAdded:Connect(SetupInventory)
+
+-- รองรับผู้เล่นที่เข้ามาก่อน Script เริ่มทำงาน
+for _, player in ipairs(Players:GetPlayers()) do
+	task.spawn(SetupInventory, player)
+end
+
+-- ========================================
+-- DROP ITEM
+-- ========================================
+
+--------------------------------------------------
+-- DROP ITEM (SHARED DROP)
+--------------------------------------------------
+
+local function DropItem(player, ItemName, Amount)
+
+	if typeof(ItemName) ~= "string" then
+		return false
+	end
+
+	Amount = math.floor(tonumber(Amount) or 1)
+
+	if Amount <= 0 then
+		return false
+	end
+
+	--------------------------------------------------
+	-- GET TEMPLATE
+	--------------------------------------------------
+
+	local ModelTemplate, Texture = GetDropTemplate(ItemName)
+
+	if not ModelTemplate then
+
+		warn("[DROP] Model Not Found:", ItemName)
+
+		return false
+	end
+
+	--------------------------------------------------
+	-- CHARACTER
+	--------------------------------------------------
+
+	local Character = player.Character
+
+	local RootPart = Character
+		and Character:FindFirstChild("HumanoidRootPart")
+
+	if not RootPart then
+		return false
+	end
+
+	--------------------------------------------------
+	-- TEMPORARY CLONE
+	-- ใช้คำนวณตำแหน่งเท่านั้น
+	--------------------------------------------------
+
+	local CloneItem = ModelTemplate:Clone()
+
+	local DropPosition = RootPart.Position
+		+ RootPart.CFrame.LookVector * 4
+
+	--------------------------------------------------
+	-- RAYCAST
+	--------------------------------------------------
+
+	local RayParams = RaycastParams.new()
+
+	RayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+	RayParams.FilterDescendantsInstances = {
+		Character,
+		CloneItem
+	}
+
+	local RayResult = workspace:Raycast(
+		DropPosition + Vector3.new(0, 10, 0),
+		Vector3.new(0, -50, 0),
+		RayParams
+	)
+
+	--------------------------------------------------
+	-- GET BOUNDING BOX
+	--------------------------------------------------
+
+	local BoxCFrame
+	local BoxSize
+	local Pivot
+
+	if CloneItem:IsA("Model") then
+
+		BoxCFrame, BoxSize = CloneItem:GetBoundingBox()
+
+		Pivot = CloneItem:GetPivot()
+
+	elseif CloneItem:IsA("BasePart") then
+
+		BoxCFrame = CloneItem.CFrame
+
+		BoxSize = CloneItem.Size
+
+		Pivot = CloneItem.CFrame
+
+	else
+
+		CloneItem:Destroy()
+
+		return false
+	end
+
+	--------------------------------------------------
+	-- CALCULATE DROP POSITION
+	--------------------------------------------------
+
+	if RayResult then
+
+		local GroundPosition = RayResult.Position
+			+ Vector3.new(0, BoxSize.Y / 2, 0)
+
+		local RelativePivot = BoxCFrame:ToObjectSpace(Pivot)
+
+		local NewBoxCFrame = CFrame.new(GroundPosition)
+			* (BoxCFrame - BoxCFrame.Position)
+
+		CloneItem:PivotTo(
+			NewBoxCFrame * RelativePivot
+		)
+
+	else
+
+		CloneItem:PivotTo(
+			CFrame.new(DropPosition + Vector3.new(0, 2, 0))
+		)
+
+	end
+
+	--------------------------------------------------
+	-- GET FINAL POSITION
+	--------------------------------------------------
+
+	local FinalPivot = CloneItem:GetPivot()
+
+	local FinalPosition = FinalPivot.Position
+
+	local _, YawAngle, _ = FinalPivot:ToOrientation()
+
+	--------------------------------------------------
+	-- REMOVE TEMPORARY CLONE
+	--------------------------------------------------
+
+	CloneItem:Destroy()
+
+	--------------------------------------------------
+	-- CREATE SHARED DROP
+	--------------------------------------------------
+
+	local DropId = CreateSharedDrop(
+		ModelTemplate,
+		ItemName,
+		FinalPosition,
+		YawAngle,
+		Amount,
+		Texture
+	)
+
+	if not DropId then
+		return false
+	end
+
+	return true
+end
+
+--------------------------------------------------
+-- SHARED PICKUP RESULT
+--------------------------------------------------
+
+local function SendSharedPickupResult(
+	player,
+	Success,
+	ItemName,
+	Amount,
+	Reason,
+	DropId
+)
+
+	SharedDropRemote:FireClient(
+		player,
+		"PickupResult",
+		Success,
+		ItemName,
+		Amount,
+		Reason,
+		DropId
+	)
+end
+
+--------------------------------------------------
+-- PICKUP SHARED DROP
+--------------------------------------------------
+
+local function PickupSharedDrop(player, DropId)
+
+	if typeof(DropId) ~= "string" or #DropId > 100 then
+		return
+	end
+
+	local CurrentTime = os.clock()
+
+	--------------------------------------------------
+	-- COOLDOWN
+	--------------------------------------------------
+
+	if CurrentTime - (SharedPickupCooldown[player] or 0) < 0.15 then
+
+		SendSharedPickupResult(
+			player,
+			false,
+			nil,
+			0,
+			"Cooldown",
+			DropId
+		)
+
+		return
+	end
+
+	SharedPickupCooldown[player] = CurrentTime
+
+	--------------------------------------------------
+	-- FIND DROP
+	--------------------------------------------------
+
+	local Record = SharedDrops[DropId]
+
+	if not Record then
+
+		SendSharedPickupResult(
+			player,
+			false,
+			nil,
+			0,
+			"NotFound",
+			DropId
+		)
+
+		return
+	end
+
+	local Data = Record.Data
+
+	if Record.Locked then
+
+		SendSharedPickupResult(
+			player,
+			false,
+			Data.ItemName,
+			0,
+			"Locked",
+			DropId
+		)
+
+		return
+	end
+
+	--------------------------------------------------
+	-- CHECK CHARACTER
+	--------------------------------------------------
+
+	local Character = player.Character
+
+	if not Character then
+		return
+	end
+
+	local Humanoid = Character:FindFirstChildOfClass("Humanoid")
+
+	local RootPart = Character:FindFirstChild("HumanoidRootPart")
+
+	if not Humanoid or Humanoid.Health <= 0 or not RootPart then
+		return
+	end
+
+	--------------------------------------------------
+	-- CHECK DISTANCE
+	--------------------------------------------------
+
+	local Offset = RootPart.Position - Data.Position
+
+	local HorizontalDistance = Vector3.new(
+		Offset.X,
+		0,
+		Offset.Z
+	).Magnitude
+
+	if HorizontalDistance > PICKUP_DISTANCE + 3 then
+
+		SendSharedPickupResult(
+			player,
+			false,
+			Data.ItemName,
+			0,
+			"TooFar",
+			DropId
+		)
+
+		return
+	end
+
+	--------------------------------------------------
+	-- CHECK ITEM CONFIG
+	--------------------------------------------------
+
+	if not GetItemConfig(Data.ItemName) then
+
+		SendSharedPickupResult(
+			player,
+			false,
+			Data.ItemName,
+			0,
+			"InvalidItem",
+			DropId
+		)
+
+		return
+	end
+
+	--------------------------------------------------
+	-- LOCK DROP
+	--------------------------------------------------
+
+	Record.Locked = true
+
+	local function Reject(Reason)
+
+		Record.Locked = false
+
+		SendSharedPickupResult(
+			player,
+			false,
+			Data.ItemName,
+			0,
+			Reason,
+			DropId
+		)
+	end
+
+	--------------------------------------------------
+	-- CHECK INVENTORY CAPACITY
+	--------------------------------------------------
+
+	local CapacityCall, MaxPickupAmount = pcall(function()
+
+		return GetMaxPickupAmount(
+			player,
+			Data.ItemName
+		)
+
+	end)
+
+	if not CapacityCall then
+
+		warn(
+			"[SharedDrop] GetMaxAddAmount Error:",
+			MaxPickupAmount
+		)
+
+		Reject("InventoryError")
+
+		return
+	end
+
+	if typeof(MaxPickupAmount) ~= "number"
+		or MaxPickupAmount ~= MaxPickupAmount
+		or MaxPickupAmount <= 0
+		or MaxPickupAmount == math.huge then
+
+		Reject("InventoryFull")
+
+		return
+	end
+
+	--------------------------------------------------
+	-- FINAL PICKUP AMOUNT
+	--------------------------------------------------
+
+	local PickupAmount = math.floor(math.min(
+		Data.Amount,
+		MaxPickupAmount
+		))
+
+	if PickupAmount <= 0 then
+
+		Reject("InventoryFull")
+
+		return
+	end
+
+	--------------------------------------------------
+	-- ADD INVENTORY
+	--------------------------------------------------
+
+	local AddCall, Success, Reason = pcall(function()
+
+		return InventoryModule.AddItem(
+			player,
+			Data.ItemName,
+			PickupAmount
+		)
+
+	end)
+
+	if not AddCall then
+
+		warn(
+			"[SharedDrop] AddItem Error:",
+			Success
+		)
+
+		Reject("InventoryError")
+
+		return
+	end
+
+	if not Success then
+
+		Reject(Reason or "AddItemFailed")
+
+		return
+	end
+
+	--------------------------------------------------
+	-- UPDATE DROP AMOUNT
+	--------------------------------------------------
+
+	Data.Amount -= PickupAmount
+
+	--------------------------------------------------
+	-- REMOVE WHEN EMPTY
+	--------------------------------------------------
+
+	if Data.Amount <= 0 then
+
+		RemoveSharedDrop(DropId)
+
+	else
+
+		-- ยังเหลือของให้ผู้เล่นคนอื่นเก็บต่อ
+		Record.Locked = false
+
+		SharedDropRemote:FireAllClients(
+			"Update",
+			DropId,
+			Data.Amount
+		)
+
+	end
+
+	--------------------------------------------------
+	-- UPDATE INVENTORY UI
+	--------------------------------------------------
+
+	task.defer(function()
+
+		UpdateInventoryCount(player)
+
+	end)
+
+	--------------------------------------------------
+	-- PICKUP SUCCESS
+	--------------------------------------------------
+
+	SendSharedPickupResult(
+		player,
+		true,
+		Data.ItemName,
+		PickupAmount,
+		nil,
+		DropId
+	)
+
+	print(
+		player.Name,
+		"Picked Shared Drop:",
+		Data.ItemName,
+		"x" .. PickupAmount,
+		"Remaining:",
+		math.max(0, Data.Amount)
+	)
+end
+
+--------------------------------------------------
+-- SHARED DROP REMOTE
+--------------------------------------------------
+
+SharedDropRemote.OnServerEvent:Connect(function(player, Action, Value)
+
+	if Action == "Sync" then
+
+		--------------------------------------------------
+		-- SYNC EXISTING DROPS
+		--------------------------------------------------
+
+		local DataList = {}
+
+		for _, Record in pairs(SharedDrops) do
+
+			if Record.Data then
+				table.insert(DataList, Record.Data)
+			end
+
+		end
+
+		SharedDropRemote:FireClient(
+			player,
+			"Sync",
+			DataList
+		)
+
+	elseif Action == "Pickup" then
+
+		PickupSharedDrop(
+			player,
+			Value
+		)
+
+	end
+
+end)
+
+-- ========================================
+-- DROP VALIDATION SYSTEM
+-- ========================================
+
+local LastDropRequest = {}
+local DropBusy = {}
+
+local DROP_REQUEST_COOLDOWN = 0.2
+
+local DropItemCooldown = {}
+
+local DROP_ITEM_MODE_CONFIG = {
+
+	Placement = {
+		Cooldown = 0.15,
+		MaxBatch = 5,
+	},
+
+	Tool = {
+		Cooldown = 0.75,
+		MaxBatch = 1,
+	},
+
+	Material = {
+		Cooldown = 0.25,
+		MaxBatch = 3,
+	},
+
+}
+
+local function GetDropItemMode(ItemName)
+
+	local ItemInfo = GetItemConfig(ItemName)
+
+	if not ItemInfo then
+		return nil
+	end
+
+	if ItemInfo.Placement == true
+		or ItemInfo.Placemet == true then
+
+		return DROP_ITEM_MODE_CONFIG.Placement
+	end
+
+	if ItemInfo.Item == true then
+		return DROP_ITEM_MODE_CONFIG.Tool
+	end
+
+	return DROP_ITEM_MODE_CONFIG.Material
+end
+
+-- ========================================
+-- SEND DROP RESULT
+-- ========================================
+
+local function SendDropResult(
+	player,
+	RequestId,
+	Success,
+	Reason,
+	ItemName,
+	Amount
+)
+
+	Remote:FireClient(player, {
+
+		RequestId = RequestId,
+
+		Success = Success == true,
+
+		Reason = Reason,
+
+		ItemName = ItemName,
+
+		Amount = Amount
+
+	}, "DropResult")
+
+end
+
+-- ========================================
+-- CHECK PLAYER
+-- ========================================
+
+local function CanPlayerDrop(player)
+
+	local Character = player.Character
+
+	if not Character then
+		return false
+	end
+
+	local Humanoid = Character:FindFirstChildOfClass("Humanoid")
+
+	local RootPart = Character:FindFirstChild("HumanoidRootPart")
+
+	if not Humanoid or Humanoid.Health <= 0 then
+		return false
+	end
+
+	if not RootPart then
+		return false
+	end
+
+	return true
+end
+
+-- ========================================
+-- PROCESS DROP REQUEST
+-- ========================================
+
+local function ProcessDropRequest(player, RequestId, Callback)
+
+	-- ตรวจสอบคำขอซ้ำ
+	if DropBusy[player] then
+
+		SendDropResult(
+			player,
+			RequestId,
+			false,
+			"Busy"
+		)
+
+		return
+	end
+
+	-- Cooldown
+	local CurrentTime = os.clock()
+
+	local LastRequest = LastDropRequest[player]
+
+	if LastRequest
+		and CurrentTime - LastRequest < DROP_REQUEST_COOLDOWN then
+
+		SendDropResult(
+			player,
+			RequestId,
+			false,
+			"Cooldown"
+		)
+
+		return
+	end
+
+	LastDropRequest[player] = CurrentTime
+
+	DropBusy[player] = true
+
+	-- ตรวจสอบการทำงานและป้องกัน Error
+	local CallSuccess,
+		Success,
+		Reason,
+		ItemName,
+		Amount = pcall(Callback)
+
+	DropBusy[player] = nil
+
+	if not CallSuccess then
+
+		warn(
+			"[DROP ERROR]",
+			player.Name,
+			Success
+		)
+
+		SendDropResult(
+			player,
+			RequestId,
+			false,
+			"ServerError"
+		)
+
+		return
+	end
+
+	-- ส่งผลกลับ Client
+	SendDropResult(
+		player,
+		RequestId,
+		Success,
+		Reason,
+		ItemName,
+		Amount
+	)
+
+end
+
+-- ========================================
+-- REMOTE EVENT
+-- ========================================
+
+local LastToolDrop = {}
+local TOOL_DROP_COOLDOWN = 0.12
+
+Remote.OnServerEvent:Connect(function(player, Message, Other1, Other2, Other3)
+
+	-- ====================================
+	-- OPEN CRAFTING TABLE
+	-- ====================================
+	if Message == "OpenCraftingTable" then
+
+		Remote:FireClient(player, nil, "OpenCraftingTable")
+
+		return
+
+	elseif Message == "OpenShop" then
+
+		local Target = Other1
+
+		if typeof(Target) ~= "Instance"
+			or not Target:IsA("Model")
+			or not Target:IsDescendantOf(workspace) then
+			return
+		end
+
+		local CollectionService = game:GetService("CollectionService")
+
+		if not CollectionService:HasTag(Target, "Npc") then
+			return
+		end
+
+		if Target:GetAttribute("Type") ~= "Shop" then
+			return
+		end
+
+		local Character = player.Character
+		local Root = Character and Character:FindFirstChild("HumanoidRootPart")
+
+		local Humanoid = Character and Character:FindFirstChildOfClass("Humanoid")
+
+		if not Root or not Humanoid or Humanoid.Health <= 0 then
+			return
+		end
+
+		if (Root.Position - Target:GetPivot().Position).Magnitude > 12 then
+			return
+		end
+
+		Remote:FireClient(player, "Open Shop")
+
+		return
+	end
+
+	-- ====================================
+	-- GET INVENTORY
+	-- ====================================
+
+	if Message == "GetInventory" then
+
+		local Inventory = InventoryFolder:FindFirstChild(
+			tostring(player.UserId)
+		)
+
+		if not Inventory then
+			Remote:FireClient(player, {}, "GetInventory")
+			return
+		end
+
+		local InvTable = {}
+
+		for _, Item in ipairs(Inventory:GetChildren()) do
+			if Item:IsA("IntValue") then
+				table.insert(InvTable, {
+					Name = Item.Name,
+					Amout = Item.Value
+				})
+			end
+		end
+
+		Remote:FireClient(player, InvTable, "GetInventory")
+
+		-- ====================================
+		-- GET ITEM
+		-- ====================================
+
+	elseif Message == "GetItem" then
+
+		local PlayerInventory = InventoryFolder:FindFirstChild(
+			tostring(player.UserId)
+		)
+
+		if not PlayerInventory then return end
+
+		if typeof(Other1) ~= "string" then return end
+
+		local Item = PlayerInventory:FindFirstChild(Other1)
+		if not Item or not Item:IsA("IntValue") then return end
+
+		local BackPack = player:FindFirstChildOfClass("Backpack")
+		local Character = player.Character
+
+		if not BackPack then return end
+
+		local BackPackItem = BackPack:FindFirstChild(Item.Name)
+			or (Character and Character:FindFirstChild(Item.Name))
+
+		-- ถ้ามี Tool อยู่แล้ว ไม่ต้อง Clone ซ้ำ
+		if BackPackItem then
+			return
+		end
+
+		if Item.Value >= 1 then
+
+			if IsItem(Other1) then
+				local Tool = ToolsFolder:FindFirstChild(Other1, true)
+
+				if Tool and Tool:IsA("Tool") then
+
+					local CloneItem = Tool:Clone()
+					CloneItem.Parent = BackPack
+
+					print("[GET ITEM] Created:", CloneItem.Name)
+
+				else
+
+					warn("[GET ITEM] Tool Not Found:", Other1)
+
+				end
+			end
+		end
+
+		-- ====================================
+		-- DESTROY IT / TRANSFER ITEM
+		-- ====================================
+
+	elseif Message == "Destroy it" then
+
+		local PlayerInventory = InventoryFolder:FindFirstChild(
+			tostring(player.UserId)
+		)
+
+		if not PlayerInventory then return end
+
+		if typeof(Other1) ~= "string" then return end
+
+		local Item = PlayerInventory:FindFirstChild(Other1)
+
+		if not Item or not Item:IsA("IntValue") then
+			return
+		end
+
+		if Item.Value <= 0 then return end
+
+		local BackPack = player:FindFirstChildOfClass("Backpack")
+		local Character = player.Character
+
+		if not BackPack then return end
+
+		local BackPackItem = BackPack:FindFirstChild(Item.Name)
+			or (Character and Character:FindFirstChild(Item.Name))
+
+		-- ====================================
+		-- DROP ITEM IF TOOL NOT FOUND
+		-- ====================================
+
+		if not BackPackItem then
+
+			local Success = DropItem(player, Item.Name, 1)
+
+			if not Success then
+				return
+			end
+
+			Item.Value -= 1
+
+
+			task.defer(function()
+				UpdateInventoryCount(player)
+			end)
+
+			print("[DROP ITEM] Dropped:", Item.Name)
+
+			return
+		end
+
+		-- ====================================
+		-- TRANSFER ITEM
+		-- ====================================
+
+		Item.Value -= 1
+
+		local AmoutOfItem = BackPackItem:FindFirstChild("Amout")
+
+		if not AmoutOfItem then
+
+			AmoutOfItem = Instance.new("IntValue")
+			AmoutOfItem.Name = "Amout"
+			AmoutOfItem.Value = 0
+			AmoutOfItem.Parent = BackPackItem
+
+		end
+
+		AmoutOfItem.Value += 1
+
+		-- ====================================
+		-- DROP ITEM (MOBILE / INVENTORY)
+		-- ====================================
+
+		-- ====================================
+		-- DROP ITEM FROM INVENTORY
+		-- ====================================
+
+	elseif Message == "DropItem" then
+
+		local RequestId = Other3
+
+		if typeof(RequestId) ~= "string" or #RequestId > 100 then
+			RequestId = nil
+		end
+
+		ProcessDropRequest(player, RequestId, function()
+
+			-- ตรวจสอบผู้เล่น
+			if not CanPlayerDrop(player) then
+				return false, "CharacterUnavailable"
+			end
+
+			local Mode = GetDropItemMode(Other1)
+
+			if not Mode then
+				return false, "InvalidItem"
+			end
+
+			local CurrentTime = os.clock()
+
+			if CurrentTime - (DropItemCooldown[player] or 0) < Mode.Cooldown then
+				return false, "Cooldown"
+			end
+
+			-- ตรวจสอบ Inventory
+			local PlayerInventory = InventoryFolder:FindFirstChild(
+				tostring(player.UserId)
+			)
+
+			if not PlayerInventory then
+				return false, "InventoryNotFound"
+			end
+
+			-- ตรวจสอบชื่อไอเทม
+			if typeof(Other1) ~= "string" or #Other1 > 100 then
+				return false, "InvalidItem"
+			end
+
+			local Item = PlayerInventory:FindFirstChild(Other1)
+
+			if not Item or not Item:IsA("IntValue") then
+				return false, "ItemNotFound"
+			end
+
+			if Item.Value <= 0 then
+				return false, "ItemEmpty"
+			end
+
+			-- ตรวจสอบจำนวนที่ Client ส่งมา
+			local RequestedAmount = tonumber(Other2)
+
+			if not RequestedAmount
+				or RequestedAmount ~= RequestedAmount
+				or RequestedAmount == math.huge
+				or RequestedAmount == -math.huge then
+
+				return false, "InvalidAmount"
+			end
+
+			local DropCount = math.floor(RequestedAmount)
+
+			DropCount = math.clamp(
+				DropCount,
+				1,
+				Mode.MaxBatch
+			)
+
+			DropCount = math.min(
+				DropCount,
+				Item.Value
+			)
+
+			if DropCount <= 0 then
+				return false, "ItemEmpty"
+			end
+
+			-- สร้าง Dropment โดย Server
+			local Success = DropItem(
+				player,
+				Item.Name,
+				DropCount
+			)
+
+			if not Success then
+				return false, "DropFailed"
+			end
+
+			DropItemCooldown[player] = CurrentTime
+			-- หักจำนวนหลังจากสร้าง Drop สำเร็จ
+			Item.Value -= DropCount
+
+			task.defer(function()
+				UpdateInventoryCount(player)
+			end)
+
+			print(
+				"[DROP ITEM SUCCESS]",
+				player.Name,
+				Item.Name,
+				"Amount:",
+				DropCount
+			)
+
+			return true, nil, Item.Name, DropCount
+
+		end)
+
+		return
+
+			-- ====================================
+			-- DROP TOOL FROM HOTBAR
+			-- ====================================
+
+			-- ====================================
+			-- DROP TOOL FROM HOTBAR
+			-- ====================================
+
+	elseif Message == "DropTool" then
+
+		local RequestId = Other3
+
+		if typeof(RequestId) ~= "string" or #RequestId > 100 then
+			RequestId = nil
+		end
+
+		ProcessDropRequest(player, RequestId, function()
+
+			-- ตรวจสอบผู้เล่น
+			if not CanPlayerDrop(player) then
+				return false, "CharacterUnavailable"
+			end
+
+			-- ตรวจสอบ Tool
+			if typeof(Other1) ~= "Instance"
+				or not Other1:IsA("Tool") then
+
+				return false, "InvalidTool"
+			end
+
+			local Tool = Other1
+			local ItemName = Tool.Name
+
+			local Backpack = player:FindFirstChildOfClass("Backpack")
+			local Character = player.Character
+
+			if not Backpack then
+				return false, "BackpackNotFound"
+			end
+
+			-- ตรวจสอบว่า Tool เป็นของผู้เล่นจริง
+			if Tool.Parent ~= Backpack
+				and Tool.Parent ~= Character then
+
+				return false, "ToolNotOwned"
+			end
+
+			-- ตรวจสอบประเภท Item
+			local IsStackItem = IsItem(ItemName)
+
+			local MaxDrop = IsStackItem and 5 or 1
+
+			local RequestedAmount = tonumber(Other2)
+
+			if not RequestedAmount
+				or RequestedAmount ~= RequestedAmount
+				or RequestedAmount == math.huge
+				or RequestedAmount == -math.huge then
+
+				return false, "InvalidAmount"
+			end
+
+			local DropCount = math.floor(RequestedAmount)
+
+			DropCount = math.clamp(
+				DropCount,
+				1,
+				MaxDrop
+			)
+
+			-- อ่านจำนวน Tool
+			local AmountValue = Tool:FindFirstChild("Amout", true)
+
+			local CurrentAmount = 1
+
+			if AmountValue and AmountValue:IsA("IntValue") then
+				CurrentAmount = math.max(0, AmountValue.Value)
+			end
+
+			if CurrentAmount <= 0 then
+				return false, "ToolEmpty"
+			end
+
+			DropCount = math.min(
+				DropCount,
+				CurrentAmount
+			)
+
+			-- สร้าง Dropment
+			local Success = DropItem(
+				player,
+				ItemName,
+				DropCount
+			)
+
+			if not Success then
+				return false, "DropFailed"
+			end
+
+			-- หักจำนวนจาก Tool
+			if IsStackItem
+				and AmountValue
+				and CurrentAmount > DropCount then
+
+				AmountValue.Value -= DropCount
+
+			else
+
+				Tool:Destroy()
+
+			end
+
+			task.defer(function()
+				UpdateInventoryCount(player)
+			end)
+
+			print(
+				"[DROP TOOL SUCCESS]",
+				player.Name,
+				ItemName,
+				"Amount:",
+				DropCount
+			)
+
+			return true, nil, ItemName, DropCount
+
+		end)
+
+		return
+	end
+
+
+	if Message == "GetInventoryCount" then
+
+		UpdateInventoryCount(player)
+
+		return
+	end
+
+
+end)
+
+--------------------------------------------------
+-- SHOP PURCHASE
+-- รับคำสั่งจาก Local Shop และตรวจสอบทุกอย่างบน Server
+--------------------------------------------------
+
+ShopRemote.OnServerEvent:Connect(function(player, Action, ItemName)
+
+	if Action ~= "Buy" then
+		return
+	end
+
+	--------------------------------------------------
+	-- COOLDOWN / DUPLICATE REQUEST
+	--------------------------------------------------
+
+	if ShopPurchaseBusy[player] then
+		ShopRemote:FireClient(player, "Busy", "BuyResult")
+		return
+	end
+
+	local CurrentTime = os.clock()
+
+	if CurrentTime - (ShopPurchaseCooldown[player] or 0)
+		< SHOP_PURCHASE_COOLDOWN then
+
+		ShopRemote:FireClient(player, "Cooldown", "BuyResult")
+		return
+	end
+
+	ShopPurchaseCooldown[player] = CurrentTime
+	ShopPurchaseBusy[player] = true
+
+	local function Reject(Reason)
+
+		ShopPurchaseBusy[player] = nil
+
+		ShopRemote:FireClient(
+			player,
+			Reason or "PurchaseFailed",
+			"BuyResult"
+		)
+	end
+
+	--------------------------------------------------
+	-- VALIDATE ITEM NAME
+	--------------------------------------------------
+
+	if typeof(ItemName) ~= "string" or #ItemName > 100 then
+		Reject("InvalidItem")
+		return
+	end
+
+	--------------------------------------------------
+	-- GET ITEM CONFIG
+	--------------------------------------------------
+
+	local ItemConfig = GetItemConfig(ItemName)
+
+	if not ItemConfig or ItemConfig.Item ~= true then
+		Reject("InvalidItem")
+		return
+	end
+
+	--------------------------------------------------
+	-- GET PRICE
+	--------------------------------------------------
+
+	local Price = tonumber(ItemConfig.price)
+
+	if not Price
+		or Price ~= Price
+		or Price == math.huge
+		or Price == -math.huge
+		or Price <= 0 then
+
+		Reject("InvalidPrice")
+		return
+	end
+
+	Price = math.floor(Price)
+
+	if Price <= 0 then
+		Reject("InvalidPrice")
+		return
+	end
+
+	--------------------------------------------------
+	-- CHECK CASH
+	--------------------------------------------------
+
+	local Leaderstats = player:FindFirstChild("leaderstats")
+	local Cash = Leaderstats and Leaderstats:FindFirstChild("Cash")
+
+	if not Cash
+		or not (Cash:IsA("IntValue") or Cash:IsA("NumberValue")) then
+
+		Reject("CashNotFound")
+		return
+	end
+
+	if Cash.Value < Price then
+		Reject("InsufficientCash")
+		return
+	end
+
+	--------------------------------------------------
+	-- CHECK INVENTORY CAPACITY
+	--------------------------------------------------
+
+	local CapacityCall, MaxAmount = pcall(function()
+		return GetMaxPickupAmount(player, ItemName)
+	end)
+
+	if not CapacityCall then
+
+		warn(
+			"[SHOP] GetMaxPickupAmount Error:",
+			player.Name,
+			MaxAmount
+		)
+
+		Reject("InventoryError")
+		return
+	end
+
+	if typeof(MaxAmount) ~= "number"
+		or MaxAmount ~= MaxAmount
+		or MaxAmount < 1 then
+
+		Reject("InventoryFull")
+		return
+	end
+
+	--------------------------------------------------
+	-- ADD ITEM TO INVENTORY
+	--------------------------------------------------
+
+	local AddCall, Success, Reason = pcall(function()
+
+		return InventoryModule.AddItem(
+			player,
+			ItemName,
+			1
+		)
+
+	end)
+
+	if not AddCall then
+
+		warn(
+			"[SHOP] AddItem Error:",
+			player.Name,
+			Success
+		)
+
+		Reject("InventoryError")
+		return
+	end
+
+	if not Success then
+		Reject(Reason or "AddItemFailed")
+		return
+	end
+
+	--------------------------------------------------
+	-- DEDUCT CASH AFTER ADD ITEM SUCCESS
+	--------------------------------------------------
+
+	Cash.Value -= Price
+
+	task.defer(function()
+		UpdateInventoryCount(player)
+	end)
+
+	ShopPurchaseBusy[player] = nil
+
+	--------------------------------------------------
+	-- SEND SUCCESS RESULT
+	--------------------------------------------------
+
+	ShopRemote:FireClient(
+		player,
+		true,
+		"BuyResult"
+	)
+
+	print(
+		"[SHOP PURCHASE SUCCESS]",
+		player.Name,
+		"Item:",
+		ItemName,
+		"Price:",
+		Price,
+		"Remaining Cash:",
+		Cash.Value
+	)
+end)
+
+Players.PlayerRemoving:Connect(function(player)
+
+	LastDropRequest[player] = nil
+	DropBusy[player] = nil
+	SharedPickupCooldown[player] = nil
+	DropItemCooldown[player] = nil
+
+	ShopPurchaseCooldown[player] = nil
+	ShopPurchaseBusy[player] = nil
+
+end)
