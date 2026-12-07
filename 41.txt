@@ -1,0 +1,2971 @@
+-- ProtalManger
+-- Locate : StarterPlayer.StarterPlayerScripts.ProtalManger
+
+local Players = game:GetService("Players")
+local Lighting = game:GetService("Lighting")
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Portal = require(ReplicatedStorage.Portal)
+
+local portalA = Portal.FromPart(workspace.World, workspace.Portals.PortalA, Enum.NormalId.Front)
+local portalB = Portal.FromPart(workspace.World, workspace.Portals.PortalB, Enum.NormalId.Front)
+
+portalA:AddSkybox(portalB:GetPart().Sky)
+portalB:AddSkybox(portalA:GetPart().Sky)
+
+portalA:Link(portalB)
+portalB:Link(portalA)
+
+-- World rendering and camera pass through
+
+local characterPortalSide = portalA
+local prevPortalSide = characterPortalSide
+
+local currentSkybox = characterPortalSide:GetPart().Sky:Clone()
+currentSkybox.Parent = Lighting
+
+local prevCamCF = workspace.CurrentCamera.CFrame
+local prevCamFocus = workspace.CurrentCamera.Focus
+
+RunService:BindToRenderStep("BeforeInput", Enum.RenderPriority.Input.Value - 1, function()
+	workspace.CurrentCamera.CFrame = prevCamCF
+	workspace.CurrentCamera.Focus = prevCamFocus
+end)
+
+RunService.RenderStepped:Connect(function(dt)
+	local successTeleA = portalA:AttemptTeleport()
+	local successTeleB = portalB:AttemptTeleport()
+	
+	if characterPortalSide == portalA and successTeleA then
+		characterPortalSide = portalB
+	elseif characterPortalSide == portalB and successTeleB then
+		characterPortalSide = portalA
+	end
+	
+	prevCamCF = workspace.CurrentCamera.CFrame
+	prevCamFocus = workspace.CurrentCamera.Focus
+	
+	local cameraPortalSide = characterPortalSide
+	
+	for _, portal in pairs({portalA, portalB}) do
+		local surfaceCF, surfaceSize = portal:GetSurface()
+		local lp = surfaceCF:PointToObjectSpace(prevCamCF.Position)
+		
+		-- only do the pass through if the camera is more than x studs behine the portal surface
+		-- if we don't do this we get weird geometry for a frame on pass through b/c of near clipping plane z
+		if lp.Z < 0.15 then
+			continue
+		end
+		
+		local success, cframe, focus = portal:GetCameraPassThrough()
+
+		if success then	
+			workspace.CurrentCamera.CFrame = cframe
+			workspace.CurrentCamera.Focus = focus
+			cameraPortalSide = portal:GetLinked()
+			break
+		end
+	end
+	
+	portalA:StepCharacters()
+	portalB:StepCharacters()
+	
+	portalA:Render()
+	portalB:Render()
+	
+	if prevPortalSide ~= cameraPortalSide then
+		currentSkybox:Destroy()
+		currentSkybox = cameraPortalSide:GetPart().Sky:Clone()
+		currentSkybox.Parent = Lighting
+	end
+	
+	prevPortalSide = cameraPortalSide
+end)
+
+local wasTouchingA = false
+local wasTouchingB = false
+
+RunService.Heartbeat:Connect(function()
+	wasTouchingA = portalA:PhysicsStep(wasTouchingA)
+	wasTouchingB = portalB:PhysicsStep(wasTouchingB)
+	
+	if not wasTouchingA and not wasTouchingB then
+		portalA:SetTouching(false)
+		portalB:SetTouching(false)
+	else
+		portalA:SetTouching(true)
+		portalB:SetTouching(true)
+	end
+end)
+
+-- Character rendering
+
+local function onCharacterAdded(player, character)
+	local cleanupA = portalA:WatchCharacter(player.Character)
+	local cleanupB = portalB:WatchCharacter(player.Character)
+	player.CharacterRemoving:Wait()
+	cleanupA:Sweep()
+	cleanupB:Sweep()
+end
+
+for _, player in pairs(Players:GetPlayers()) do
+	if player.Character then
+		task.spawn(onCharacterAdded, player, player.Character)
+	end
+	
+	player.CharacterAdded:Connect(function(character)
+		onCharacterAdded(player, character)
+	end)
+end
+
+Players.PlayerAdded:Connect(function(player)
+	player.CharacterAdded:Connect(function(character)
+		onCharacterAdded(player, character)
+	end)
+end)
+
+-- ViewportWindow
+-- Locate : ReplicatedStorage.ViewportWindow
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Helpers = require(ReplicatedStorage.Utility.Helpers)
+local Class = require(ReplicatedStorage.Utility.Class)
+
+local Lighting = game:GetService("Lighting")
+
+local VEC_XZ = Vector3.new(1, 0, 1)
+local VEC_YZ = Vector3.new(0, 1, 1)
+local Y_SPIN = CFrame.fromEulerAnglesXYZ(0, math.pi, 0)
+
+local FLIP_X = CFrame.new(0, 0, 0, 1, 0, 0, 0, -1, 0, 0, 0, 1)
+local SIDE_CFRAME = FLIP_X * CFrame.fromEulerAnglesXYZ(math.pi, math.pi, 0)
+local TOP_CFRAME = FLIP_X * CFrame.fromEulerAnglesXYZ(math.pi, math.pi/2, 0)
+local BOTTOM_CFRAME = FLIP_X * CFrame.fromEulerAnglesXYZ(math.pi, -math.pi/2, 0)
+
+local SIDES = {
+	["SkyboxBk"] = Enum.NormalId.Back,
+	["SkyboxFt"] = Enum.NormalId.Front,
+	["SkyboxLf"] = Enum.NormalId.Left,
+	["SkyboxRt"] = Enum.NormalId.Right
+}
+
+-- Class
+
+local ViewportWindow = Class("ViewportWindow")
+
+function ViewportWindow:__init(surfaceGui)
+	self.surfaceGui = surfaceGui
+
+	self.camera = Instance.new("Camera")
+	self.camera.Parent = surfaceGui
+
+	self.worldFrame = self:_createVPF("WorldFrame", 2)
+	self.skyboxFrame = self:_createVPF("SkyboxFrame", 1)
+
+	self.worldRoot = Instance.new("WorldModel")
+	self.worldRoot.Parent = self.worldFrame
+end
+
+-- Private
+
+function ViewportWindow:_createVPF(name, zindex)
+	local vpf = Instance.new("ViewportFrame")
+	vpf.LightColor = Color3.new(0, 0, 0)
+	vpf.Size = UDim2.new(1, 0, 1, 0)
+	vpf.Position = UDim2.new(0, 0, 0, 0)
+	vpf.AnchorPoint = Vector2.new(0, 0)
+	vpf.BackgroundTransparency = 1
+	vpf.LightDirection = -Lighting:GetSunDirection()
+	vpf.Ambient = Lighting.Ambient
+	vpf.Name = name
+	vpf.ZIndex = zindex
+	vpf.CurrentCamera = self.camera
+	vpf.Parent = self.surfaceGui
+
+	return vpf
+end
+
+function ViewportWindow:_refreshVisibility(cameraCFrame, surfaceCFrame, surfaceSize, marginOfError)
+	local aabbCF, aabbSize = Helpers.getAABB({
+		surfaceCFrame * Vector3.new(-surfaceSize.X / 2 + marginOfError, surfaceSize.Y / 2 - marginOfError, -marginOfError),
+		surfaceCFrame * Vector3.new(surfaceSize.X / 2 - marginOfError, surfaceSize.Y / 2 - marginOfError, -marginOfError),
+		surfaceCFrame * Vector3.new(surfaceSize.X / 2 - marginOfError, -surfaceSize.Y / 2 + marginOfError, -marginOfError),
+		surfaceCFrame* Vector3.new(-surfaceSize.X / 2 + marginOfError, -surfaceSize.Y / 2 + marginOfError, -marginOfError),
+		cameraCFrame.Position,
+	})
+	
+	-- region3 is more performant tmk over newer API which allows rotation (which we don't need)
+	-- local overlap = self.worldRoot:GetPartBoundsInBox(aabbCF, aabbSize)
+	local overlap = self.worldRoot:FindPartsInRegion3(Region3.new(
+		aabbCF.Position + aabbSize / 2,
+		aabbCF.Position - aabbSize / 2
+	), nil, math.huge)
+	
+	local overlapped = {}
+	for _, part in pairs(overlap) do
+		part.LocalTransparencyModifier = 1
+		overlapped[part] = true
+	end
+	
+	for _, instance in pairs(self.worldRoot:GetDescendants()) do
+		if instance:IsA("BasePart") and not overlapped[instance] then
+			instance.LocalTransparencyModifier = 0
+		end
+	end
+end
+
+-- Public
+
+function ViewportWindow:AddSkybox(skybox)
+	self.skyboxFrame:ClearAllChildren()
+	
+	local model = Instance.new("Model")
+
+	local side = Instance.new("Part")
+	side.Anchored = true
+	side.CanCollide = false
+	side.CanTouch = false
+	side.Transparency = 1
+	side.Size = Vector3.new(1, 1, 1)
+
+	local mesh = Instance.new("BlockMesh")
+	mesh.Scale = Vector3.new(10000, 10000, 10000)
+	mesh.Parent = side
+
+	local top = side:Clone()
+	local bottom = side:Clone()
+
+	for property, enum in pairs(SIDES) do
+		local decal = Instance.new("Decal")
+		decal.Texture = skybox[property]
+		decal.Face = enum
+		decal.Parent = side
+	end
+
+	local decalTop = Instance.new("Decal")
+	decalTop.Texture = skybox.SkyboxUp
+	decalTop.Face = Enum.NormalId.Top
+	decalTop.Parent = top
+
+	local decalBottom = Instance.new("Decal")
+	decalBottom.Texture = skybox.SkyboxDn
+	decalBottom.Face = Enum.NormalId.Bottom
+	decalBottom.Parent = bottom
+
+	side.CFrame = SIDE_CFRAME
+	top.CFrame = TOP_CFRAME
+	bottom.CFrame = BOTTOM_CFRAME
+
+	side.Parent = model
+	top.Parent = model
+	bottom.Parent = model
+	
+	model.Name = "SkyboxModel"
+	model.Parent = self.skyboxFrame
+end
+
+function ViewportWindow:GetWorldFrame()
+	return self.worldFrame
+end
+
+function ViewportWindow:GetWorldRoot()
+	return self.worldRoot
+end
+
+function ViewportWindow:GetPart()
+	return self.surfaceGui.Adornee
+end
+
+function ViewportWindow:GetSurface()
+	local part = self.surfaceGui.Adornee
+
+	local v = -Vector3.FromNormalId(self.surfaceGui.Face)
+	local u = Vector3.new(v.y, math.abs(v.x + v.z), 0)
+	local lcf = CFrame.fromMatrix(Vector3.new(), u:Cross(v), u, v)
+	local cf = part.CFrame * CFrame.new(-v * part.Size/2) * lcf
+
+	return cf, Vector3.new(
+		math.abs(lcf.XVector:Dot(part.Size)),
+		math.abs(lcf.YVector:Dot(part.Size)),
+		math.abs(lcf.ZVector:Dot(part.Size))
+	)
+end
+
+function ViewportWindow:Render(cameraCFrame, surfaceCFrame, surfaceSize)
+	local camera = workspace.CurrentCamera
+
+	cameraCFrame = cameraCFrame or camera.CFrame
+	if not (surfaceCFrame and surfaceSize) then
+		surfaceCFrame, surfaceSize = self:GetSurface()
+	end
+	
+	if surfaceCFrame:PointToObjectSpace(cameraCFrame.Position).Z > 0 then
+		return
+	end 
+
+	local xCross = surfaceCFrame.YVector:Cross(cameraCFrame.ZVector)
+	local xVector = xCross:Dot(xCross) > 0 and xCross.Unit or cameraCFrame.XVector
+	local levelCameraCFrame = CFrame.fromMatrix(cameraCFrame.Position, xVector, surfaceCFrame.YVector)
+
+	local tc = surfaceCFrame * Vector3.new(0, surfaceSize.y/2, 0)
+	local bc = surfaceCFrame * Vector3.new(0, -surfaceSize.y/2, 0)
+	local cstc = levelCameraCFrame:PointToObjectSpace(tc)
+	local csbc = levelCameraCFrame:PointToObjectSpace(bc)
+
+	local tv = (cstc * VEC_YZ).Unit
+	local bv = (csbc * VEC_YZ).Unit
+	local alpha = math.sign(tv.y) * math.acos(-tv.z)
+	local beta = math.sign(bv.y) * math.acos(-bv.z)
+
+	local fovH = 2 * math.tan(math.rad(camera.FieldOfView / 2))
+	local surfaceFovH = math.tan(alpha) - math.tan(beta)
+	local fovRatio = surfaceFovH / fovH
+
+	local dv = surfaceCFrame:VectorToObjectSpace(surfaceCFrame.Position - cameraCFrame.Position)
+	local dvXZ = (dv * VEC_XZ).Unit
+	local dvXY = dv * VEC_YZ
+
+	local dvx = -dvXZ.z
+	local camXZ = (surfaceCFrame:VectorToObjectSpace(cameraCFrame.LookVector) * VEC_XZ).Unit
+	local scale = camXZ:Dot(dvXZ) / dvx
+	local tanArcCos = math.sqrt(1 - dvx*dvx) / dvx
+
+	local w, h = 1, 1
+	if self.surfaceGui.SizingMode == Enum.SurfaceGuiSizingMode.FixedSize then
+		h = surfaceSize.x / surfaceSize.y
+	end
+
+	local dx = math.sign(dv.x*dv.z) * tanArcCos
+	local dy = dvXY.y / dvXY.z * h
+	local d = math.abs(scale * fovRatio * h)
+
+	local newCFrame = (surfaceCFrame - surfaceCFrame.Position) * Y_SPIN
+		* CFrame.new(0, 0, 0, w, 0, 0, 0, h, 0, dx, dy, d)
+
+	local max = 0
+	local components = {newCFrame:GetComponents()}
+	for i = 1, #components do
+		max = math.max(max, math.abs(components[i]))
+	end
+
+	for i = 1, #components do
+		components[i] = components[i] / max
+	end
+
+	local scaledCFrame = CFrame.new(unpack(components)) + cameraCFrame.Position
+
+	self.camera.FieldOfView = camera.FieldOfView
+	self.camera.CFrame = scaledCFrame
+	
+	-- this eats performance!
+	-- self:_refreshVisibility(cameraCFrame, surfaceCFrame, surfaceSize, 0.001)
+end
+
+--
+
+return ViewportWindow
+
+-- Portal
+-- Locate : ReplicatedStorage.Portal
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ViewportWindow = require(ReplicatedStorage.ViewportWindow)
+local Helpers = require(ReplicatedStorage.Utility.Helpers)
+local Llama = require(ReplicatedStorage.Packages.Llama)
+local Class = require(ReplicatedStorage.Utility.Class)
+local Maid = require(ReplicatedStorage.Utility.Maid)
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local PhysicsService = game:GetService("PhysicsService")
+
+local DUPLICATE_CHARACTER = true
+local Y_SPIN = CFrame.fromEulerAnglesYXZ(0, math.pi, 0)
+
+-- Class
+
+local Portal = Class("Portal", ViewportWindow)
+
+function Portal:__init(world, surfaceGui)
+	ViewportWindow.__init(self, surfaceGui)
+	
+	self.linked = nil
+	self.prevHRP = nil
+	self.prevHRPPosition = nil
+	
+	self.characterSteppers = {}
+	self.hole = self:_createPhysicsHole(20, 20, 5)
+	
+	local portalPart = self:GetPart()
+	local worldCollider = self:_createCollider()
+	
+	local worldCopy, worldMatches = Helpers.cloneMatch(world)
+	self.filteredMatches = Llama.Dictionary.filter(worldMatches, function(value, key)
+		return key:IsA("BasePart") and not key.Anchored
+	end)
+	
+	self.characterCollider = self:_createCollider(0)
+	self.characterCollider.Parent = portalPart.Parent
+
+	worldCopy.Parent = self.worldRoot
+	worldCollider.Parent = portalPart.Parent
+	portalPart.CanCollide = false
+	
+	self.maid = Maid.new()
+	
+	self.maid:Mark(self.hole)
+	self.maid:Mark(worldCollider)
+	self.maid:Mark(self.characterCollider)
+end
+
+function Portal.FromPart(world, part, normalId)
+	local surfaceGui = Instance.new("SurfaceGui")
+	surfaceGui.Face = normalId
+	surfaceGui.CanvasSize = Vector2.new(1024, 1024)
+	surfaceGui.SizingMode = Enum.SurfaceGuiSizingMode.FixedSize
+	surfaceGui.Adornee = part
+	surfaceGui.ClipsDescendants = true
+	surfaceGui.ResetOnSpawn = false
+	surfaceGui.Parent = Players.LocalPlayer.PlayerGui
+
+	return Portal.new(world, surfaceGui)
+end
+
+-- Private
+
+function Portal:_weldToWindow(offset, size)
+	local part = Instance.new("Part")
+	part.Transparency = 1
+	part.Massless = true
+	part.Size = size
+
+	local motor = Instance.new("Motor6D")
+	motor.C0 = offset
+	motor.Part0 = self:GetPart()
+	motor.Part1 = part
+	motor.Parent = part
+
+	return part
+end
+
+function Portal:_createPhysicsHole(width, height, depth)
+	local hole = Instance.new("Model")
+	local _, surfaceSize = self:GetSurface()
+
+	-- top
+	self:_weldToWindow(
+		CFrame.new(0, (surfaceSize.Y + height) / 2, depth / 2),
+		Vector3.new(surfaceSize.X, height, surfaceSize.Z + depth)
+	).Parent = hole
+
+	-- bottom
+	self:_weldToWindow(
+		CFrame.new(0, -(surfaceSize.Y + height) / 2, depth / 2),
+		Vector3.new(surfaceSize.X, height, surfaceSize.Z + depth)
+	).Parent = hole
+
+	-- right
+	self:_weldToWindow(
+		CFrame.new((surfaceSize.X + width) / 2, 0, depth / 2),
+		Vector3.new(width, height * 2 + surfaceSize.Y, surfaceSize.Z + depth)
+	).Parent = hole
+
+	-- left
+	self:_weldToWindow(
+		CFrame.new(-(surfaceSize.X + width) / 2, 0, depth / 2),
+		Vector3.new(width, height * 2 + surfaceSize.Y, surfaceSize.Z + depth)
+	).Parent = hole
+
+	-- backing
+	self:_weldToWindow(
+		CFrame.new(0, 0, depth + 0.6),
+		Vector3.new(width * 2 + surfaceSize.X, height * 2 + surfaceSize.Y, 1)
+	).Parent = hole
+
+	return hole
+end
+
+function Portal:_createCollider(collisionGroupId)
+	local part = self:GetPart()
+
+	local collider = part:Clone()
+	collider:ClearAllChildren()
+	collider.Name = part.Name .. "Collider"
+	collider.Massless = true
+	collider.Anchored = false
+	collider.CanCollide = true
+	collider.CanTouch = false
+	collider.Transparency = 1
+	
+	if collisionGroupId then
+		collider.CollisionGroupId = collisionGroupId
+	end
+
+	local motor = Instance.new("Motor6D")
+	motor.Part0 = part
+	motor.Part1 = collider
+	motor.Parent = collider
+	
+	return collider
+end
+
+function Portal:_isInFrontOf(wasTouching, depth, hrp)
+	if not hrp then
+		local character = Players.LocalPlayer.Character
+		hrp = character and character:FindFirstChild("HumanoidRootPart")
+	end
+
+	if hrp then
+		local surfaceCF, surfaceSize = self:GetSurface()
+
+		local boundCF = surfaceCF * CFrame.new(0, 0, -depth / 2)
+		local boundSize = Vector3.new(surfaceSize.X, surfaceSize.Y, depth)
+		
+		if wasTouching then
+			boundCF = boundCF * CFrame.new(0, 0, surfaceSize.Z)
+			boundSize = boundSize + Vector3.new(0, 0, surfaceSize.Z)
+		end
+		
+		local overlap = OverlapParams.new()
+		overlap.FilterType = Enum.RaycastFilterType.Whitelist
+		overlap.FilterDescendantsInstances = {hrp}
+
+		return (#workspace:GetPartBoundsInBox(boundCF, boundSize, overlap) > 0)
+	end
+
+	return false
+end
+
+function Portal:_teleport(hrp, humanoid)
+	local camera = workspace.CurrentCamera
+	
+	local fromSurface = self:GetSurface()
+	local toSurface = self.linked:GetSurface()
+	toSurface = toSurface * Y_SPIN
+
+	hrp.CFrame = toSurface * fromSurface:ToObjectSpace(hrp.CFrame)
+	hrp.Velocity = toSurface:VectorToWorldSpace(fromSurface:VectorToObjectSpace(hrp.Velocity))
+	hrp.RotVelocity = toSurface:VectorToWorldSpace(fromSurface:VectorToObjectSpace(hrp.RotVelocity))
+	
+	humanoid:Move(toSurface:VectorToWorldSpace(fromSurface:VectorToObjectSpace(humanoid.MoveDirection)))
+	
+	camera.Focus = toSurface * fromSurface:ToObjectSpace(camera.Focus)
+	camera.CFrame = toSurface * fromSurface:ToObjectSpace(camera.CFrame)
+end
+
+-- Public
+
+function Portal:Link(otherPortal)
+	self.linked = otherPortal
+end
+
+function Portal:GetLinked()
+	return self.linked
+end
+
+function Portal:GetCameraPassThrough()
+	local portalPart = self:GetPart()
+	local camera = workspace.CurrentCamera
+
+	local result = Helpers.raycast(workspace, camera.Focus.Position, (camera.CFrame.Position - camera.Focus.Position), {
+		FilterType = Enum.RaycastFilterType.Whitelist,
+		Instances = {portalPart},
+	})
+
+	if result and result.Normal:Dot(portalPart.CFrame.ZVector) <= -0.999 then
+		local fromSurface = self:GetSurface()
+		local toSurface = self.linked:GetSurface()
+		toSurface = toSurface * Y_SPIN
+		
+		local newCFrame = toSurface * fromSurface:ToObjectSpace(camera.CFrame)
+		local newFocus =  toSurface * fromSurface:ToObjectSpace(camera.Focus)
+
+		return true, newCFrame, newFocus
+	end
+
+	return false
+end
+
+function Portal:AttemptTeleport()
+	local success = false
+
+	local character = Players.LocalPlayer.Character
+	local humanoid = character and character:FindFirstChild("Humanoid")
+	local hrp = humanoid and humanoid.RootPart
+
+	if hrp and hrp == self.prevHRP then
+		local portalPart = self:GetPart()
+		local result = Helpers.raycast(workspace, self.prevHRPPosition, (hrp.Position - self.prevHRPPosition), {
+			FilterType = Enum.RaycastFilterType.Whitelist,
+			Instances = {portalPart},
+		})
+
+		if result and result.Normal:Dot(portalPart.CFrame.ZVector) <= -0.999 then
+			self:_teleport(hrp, humanoid)
+			success = true
+		end
+	end
+
+	self.prevHRP = hrp
+	self.prevHRPPosition = hrp and hrp.Position
+
+	return success
+end
+
+function Portal:Render()
+	self.surfaceGui.Enabled = not not self.linked
+
+	if self.linked then
+		local cameraCF = workspace.CurrentCamera.CFrame
+		local mySurfaceCF, mySurfaceSize = self:GetSurface()
+		local linkedSurfaceCF, linkedSurfaceSize = self.linked:GetSurface()
+
+		local newSurfaceCF = linkedSurfaceCF * Y_SPIN
+		local newCameraCF = newSurfaceCF * mySurfaceCF:ToObjectSpace(cameraCF)
+		
+		ViewportWindow.Render(self, newCameraCF, newSurfaceCF, linkedSurfaceSize)
+	end
+end
+
+function Portal:SetTouching(enabled)
+	self.hole.Parent = enabled and self.characterCollider or nil
+	self.characterCollider.CanCollide = not enabled
+end
+
+function Portal:PhysicsStep(wasTouching)
+	if self.linked then
+		if self:_isInFrontOf(wasTouching, 5) then
+			wasTouching = true
+		else
+			wasTouching = false
+		end
+
+		for real, copy in pairs(self.filteredMatches) do
+			copy.CFrame = real.CFrame
+		end
+	end
+	
+	return wasTouching
+end
+
+function Portal:WatchCharacter(character)
+	local function refresh()
+		local characterCopy, characterMatches = Helpers.cloneMatch(character)
+		local filteredMatches = Llama.Dictionary.filter(characterMatches, function(value, key)
+			return key:IsA("BasePart")
+		end)
+		
+		if characterCopy:FindFirstChild("Humanoid") then
+			characterCopy.Humanoid.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+		end
+		
+		for real, copy in pairs(filteredMatches) do
+			copy.Anchored = true
+			copy.CollisionGroupId = PhysicsService:GetCollisionGroupId("NoCollision")
+		end
+		
+		return characterCopy, filteredMatches
+	end
+	
+	local cleanup = Maid.new()
+	local characterCopy, filteredMatches = refresh()
+	local characterCopy2, filteredMatches2 = refresh()
+	
+	characterCopy.Parent = self.worldFrame
+	
+	self.characterSteppers[character] = function()
+		if self.linked and filteredMatches then
+			local portalPart = self:GetPart()
+			local surfaceCF, surfaceSize = self:GetSurface()
+			
+			local foundSet = {}
+			if character.PrimaryPart and self:_isInFrontOf(false, 5, character.PrimaryPart) then
+				local overlap = OverlapParams.new()
+				overlap.FilterType = Enum.RaycastFilterType.Whitelist
+				overlap.FilterDescendantsInstances = {character}
+				overlap.CollisionGroup = "Characters"
+
+				local foundList = workspace:GetPartBoundsInBox(portalPart.CFrame, portalPart.Size, overlap)
+				foundSet = Llama.Set.fromList(foundList)
+			end
+			
+			local fromSurface = self:GetSurface()
+			local toSurface = self.linked:GetSurface()
+			toSurface = toSurface * Y_SPIN
+			
+			local visibleWorld = {}
+			
+			for real, copy in pairs(filteredMatches) do
+				if foundSet[real] then
+					copy.CFrame = toSurface * fromSurface:ToObjectSpace(real.CFrame)
+					
+					local worldMatch = filteredMatches2[real]
+					if DUPLICATE_CHARACTER and worldMatch then
+						worldMatch.CFrame = toSurface * fromSurface:ToObjectSpace(real.CFrame)
+						visibleWorld[real] = true
+					end
+				else
+					copy.CFrame = real.CFrame
+				end
+			end
+			
+			if next(visibleWorld) then
+				for real, copy in pairs(filteredMatches2) do
+					if visibleWorld[real] then
+						copy.LocalTransparencyModifier = real.LocalTransparencyModifier
+					else
+						copy.LocalTransparencyModifier = 1
+					end
+				end
+				characterCopy2.Parent = workspace.FakeCharacters
+			else
+				characterCopy2.Parent = nil
+			end
+		end
+	end
+	
+	self.characterSteppers[character]()
+	
+	cleanup:Mark(function()
+		self.characterSteppers[character] = nil
+	end)
+	
+	cleanup:Mark(character.DescendantAdded:Connect(function(instance)
+		if not instance:IsA("BasePart") then return end
+		characterCopy:Destroy()
+		characterCopy, filteredMatches = refresh()
+		characterCopy2, filteredMatches2 = refresh()
+		characterCopy.Parent = self.worldFrame
+	end))
+	
+	cleanup:Mark(character.DescendantRemoving:Connect(function(instance)
+		if not instance:IsA("BasePart") then return end
+		characterCopy:Destroy()
+		characterCopy, filteredMatches = refresh()
+		characterCopy2, filteredMatches2 = refresh()
+		
+		if filteredMatches[instance] then
+			filteredMatches[instance]:Destroy()
+			filteredMatches[instance] = nil
+		end
+		
+		if filteredMatches2[instance] then
+			filteredMatches2[instance]:Destroy()
+			filteredMatches2[instance] = nil
+		end
+		
+		characterCopy.Parent = self.worldFrame
+	end))
+	
+	cleanup:Mark(function()
+		characterCopy:Destroy()
+	end)
+	
+	return cleanup
+end
+
+function Portal:StepCharacters()
+	for character, stepper in pairs(self.characterSteppers) do
+		stepper()
+	end
+end
+
+function Portal:Destroy()
+	self.maid:Sweep()
+end
+
+--
+
+return Portal
+
+-- Maid
+-- Locate : ReplicatedStorage.Utility.Maid
+
+local FORMAT_STR = "Maid does not support type \"%s\""
+
+local DESTRUCTORS = {
+	["function"] = function(item)
+		item()
+	end;
+	["RBXScriptConnection"] = function(item)
+		item:Disconnect()
+	end;
+	["Instance"] = function(item)
+		item:Destroy()
+	end;
+	["table"] = function(item)
+		item:Destroy()
+	end
+}
+
+-- Class
+
+local MaidClass = {}
+MaidClass.__index = MaidClass
+MaidClass.ClassName = "Maid"
+
+-- Public Constructors
+
+function MaidClass.new(...)
+	local self = setmetatable({}, MaidClass)
+
+	self.Trash = {}
+
+	for _, item in pairs({...}) do
+		self:Mark(item)
+	end
+
+	return self
+end
+
+-- Public Methods
+
+function MaidClass:Mark(item)
+	local tof = typeof(item)
+	
+	if DESTRUCTORS[tof] then
+		self.Trash[item] = tof
+	else
+		error(FORMAT_STR:format(tof), 2)
+	end
+end
+
+function MaidClass:Unmark(item)
+	if item then
+		self.Trash[item] = nil
+	else
+		self.Trash = {}
+	end
+end
+
+function MaidClass:Sweep()
+	for item, tof in pairs(self.Trash) do
+		DESTRUCTORS[tof](item)
+	end
+	self.Trash = {}
+end
+
+MaidClass.Destroy = MaidClass.Sweep
+
+MaidClass.mark = MaidClass.Mark
+MaidClass.unmark = MaidClass.Unmark
+MaidClass.sweep = MaidClass.Sweep
+MaidClass.destroy = MaidClass.Sweep
+
+--
+
+return MaidClass
+
+-- Helpers
+-- Locate : ReplicatedStorage.Utility.Helpers
+
+local module = {}
+
+function module.getAABB(points)
+	local maxX, minX = points[1].X, points[1].X
+	local maxY, minY = points[1].Y, points[1].Y
+	local maxZ, minZ = points[1].Z, points[1].Z
+
+	for i = 2, #points do
+		local point = points[i]
+
+		maxX = math.max(maxX, point.X)
+		maxY = math.max(maxY, point.Y)
+		maxZ = math.max(maxZ, point.Z)
+		minX = math.min(minX, point.X)
+		minY = math.min(minY, point.Y)
+		minZ = math.min(minZ, point.Z)
+	end
+
+	local max = Vector3.new(maxX, maxY, maxZ)
+	local min = Vector3.new(minX, minY, minZ)
+
+	return CFrame.new((max + min) / 2), max - min
+end
+
+function module.cloneMatch(instance)
+	local matches = {}
+	local byIndex = instance:GetDescendants()
+
+	for i, child in pairs(byIndex) do
+		child:SetAttribute("cloneMatchId", i)
+	end
+
+	local archivable = instance.Archivable
+	instance.Archivable = true
+	local copy = instance:Clone()
+	instance.Archivable = archivable
+
+	for _, child in pairs(copy:GetDescendants()) do
+		local i = child:GetAttribute("cloneMatchId")
+		local found = byIndex[i]
+
+		if found then
+			matches[found] = child
+			byIndex[i] = nil
+			found:SetAttribute("cloneMatchId", nil)
+		end
+
+		child:SetAttribute("cloneMatchId", nil)
+	end
+
+	for _, child in pairs(byIndex) do
+		-- couldn't find a match for some reason...
+		child:SetAttribute("cloneMatchId", nil)
+	end
+
+	matches[instance] = copy
+
+	return copy, matches
+end
+
+function module.raycast(worldRoot, from, direction, options)
+	local params = RaycastParams.new()
+
+	params.FilterType = options.FilterType or Enum.RaycastFilterType.Blacklist
+	params.FilterDescendantsInstances = options.Instances or {}
+	params.CollisionGroup = options.CollisionGroup or "Default"
+
+	if options.IgnoreWater ~= nil then
+		params.IgnoreWater = not not options.IgnoreWater
+	end
+
+	return worldRoot:Raycast(from, direction, params)
+end
+
+return module
+
+
+-- Class
+-- Locate : ReplicatedStorage.Utility.Class
+
+local INHERITED = {
+	["__add"] = true,
+	["__call"] = true,
+	["__concat"] = true,
+	["__div"] = true,
+	["__le"] = true,
+	["__lt"] = true,
+	["__mod"] = true,
+	["__mul"] = true,
+	["__pow"] = true,
+	["__sub"] = true,
+	["__tostring"] = true,
+	["__unm"] = true,
+
+	["__index"] = false,
+	["__newindex"] = false,
+}
+
+-- Functions
+
+local function __tostring(self)
+	return self.ClassName
+end
+
+local function createClass(className, superClass)
+	local class = {}
+	class.__index = class
+	class.__tostring = __tostring
+	class.ClassName = className
+
+	function class.new(...)
+		local self = setmetatable({}, class)
+
+		if self.__init then
+			self:__init(...)
+		end
+
+		return self
+	end
+
+	if superClass then
+		class.Super = superClass
+		setmetatable(class, superClass)
+
+		for methodName, shouldInherit in pairs(INHERITED) do
+			if shouldInherit then
+				class[methodName] = superClass[methodName]
+			end
+		end
+	end
+
+	return class
+end
+
+--
+
+return createClass
+
+-- Llama
+-- Locate : Packages.Llama
+
+local Llama = {
+	Dictionary = require(script.Dictionary),
+	List = require(script.List),
+	Set = require(script.Set),
+
+	equalObjects = require(script.equalObjects),
+	isEmpty = require(script.isEmpty),
+
+	None = require(script.None),
+}
+
+return Llama
+
+-- Dictionary
+-- Locate : Packages.Llama.Dictionary
+
+local Dictionary = {
+	copy = require(script.copy),
+	copyDeep = require(script.copyDeep),
+	count = require(script.count),
+	equals = require(script.equals),
+	equalsDeep = require(script.equalsDeep),
+	every = require(script.every),
+	filter = require(script.filter),
+	flatten = require(script.flatten),
+	flip = require(script.flip),
+	fromLists = require(script.fromLists),
+	has = require(script.has),
+	includes = require(script.includes),
+	join = require(script.merge),
+	joinDeep = require(script.mergeDeep),
+	keys = require(script.keys),
+	map = require(script.map),
+	merge = require(script.merge),
+	mergeDeep = require(script.mergeDeep),
+	removeKey = require(script.removeKey),
+	removeKeys = require(script.removeKeys),
+	removeValue = require(script.removeValue),
+	removeValues = require(script.removeValues),
+	set = require(script.set),
+	some = require(script.some),
+	update = require(script.update),
+	values = require(script.values),
+}
+
+return Dictionary
+
+-- List
+-- Locate : Packages.Llama.List
+
+local List = {
+	append = require(script.push),
+	concat = require(script.concat),
+	concatDeep = require(script.concatDeep),
+	copy = require(script.copy),
+	copyDeep = require(script.copyDeep),
+	count = require(script.count),
+	create = require(script.create),
+	equals = require(script.equals),
+	equalsDeep = require(script.equalsDeep),
+	every = require(script.every),
+	filter = require(script.filter),
+	find = require(script.find),
+	findLast = require(script.findLast),
+	findWhere = require(script.findWhere),
+	findWhereLast = require(script.findWhereLast),
+	first = require(script.first),
+	flatten = require(script.flatten),
+	includes = require(script.includes),
+	insert = require(script.insert),
+	join = require(script.concat),
+	joinDeep = require(script.concatDeep),
+	last = require(script.last),
+	map = require(script.map),
+	pop = require(script.pop),
+	push = require(script.push),
+	reduce = require(script.reduce),
+	reduceRight = require(script.reduceRight),
+	removeIndex = require(script.removeIndex),
+	removeIndices = require(script.removeIndices),
+	removeValue = require(script.removeValue),
+	removeValues = require(script.removeValues),
+	reverse = require(script.reverse),
+	set = require(script.set),
+	shift = require(script.shift),
+	slice = require(script.slice),
+	some = require(script.some),
+	sort = require(script.sort),
+	splice = require(script.splice),
+	toSet = require(script.toSet),
+	unshift = require(script.unshift),
+	update = require(script.update),
+	zip = require(script.zip),
+	zipAll = require(script.zipAll),
+}
+
+return List
+
+-- none
+-- Locate : Packages.Llama.none
+
+local None = newproxy(true)
+
+getmetatable(None).__tostring = function()
+	return "Llama.None"
+end
+
+return None
+
+-- Script
+-- Locate : Workspace.Script
+
+wait(3)
+i = 0
+while (i < 1) do
+	wait(0.1)
+	game.Workspace.cover.Transparency = i
+	i = i + 0.03
+end
+game.Workspace.cover.CanCollide = false
+
+-- equalObjects
+-- Locate : Packages.Llama.equalObjects
+
+local function equalObjects(...)
+	local firstObject = select(1, ...)
+
+	for i = 2, select('#', ...) do
+		if firstObject ~= select(i, ...) then
+			return false
+		end
+	end
+
+	return true
+end
+
+return equalObjects
+
+-- Script
+-- Locate : Workspace.Script
+
+wait(3)
+i = 0
+while (i < 1) do
+	wait(0.1)
+	game.Workspace.cover.Transparency = i
+	i = i + 0.03
+end
+game.Workspace.cover.CanCollide = false
+
+-- t
+-- Locate : Packages.Llama.isEmpty.t
+
+
+-- t: a runtime typechecker for Roblox
+
+-- regular lua compatibility
+local typeof = typeof or type
+
+local function primitive(typeName)
+	return function(value)
+		local valueType = typeof(value)
+		if valueType == typeName then
+			return true
+		else
+			return false, string.format("%s expected, got %s", typeName, valueType)
+		end
+	end
+end
+
+local t = {}
+
+--[[**
+	matches any type except nil
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+function t.any(value)
+	if value ~= nil then
+		return true
+	else
+		return false, "any expected, got nil"
+	end
+end
+
+--Lua primitives
+
+--[[**
+	ensures Lua primitive boolean type
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+t.boolean = primitive("boolean")
+
+--[[**
+	ensures Lua primitive thread type
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+t.thread = primitive("thread")
+
+--[[**
+	ensures Lua primitive callback type
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+t.callback = primitive("function")
+t["function"] = t.callback
+
+--[[**
+	ensures Lua primitive none type
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+t.none = primitive("nil")
+t["nil"] = t.none
+
+--[[**
+	ensures Lua primitive string type
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+t.string = primitive("string")
+
+--[[**
+	ensures Lua primitive table type
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+t.table = primitive("table")
+
+--[[**
+	ensures Lua primitive userdata type
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+t.userdata = primitive("userdata")
+
+--[[**
+	ensures value is a number and non-NaN
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+function t.number(value)
+	local valueType = typeof(value)
+	if valueType == "number" then
+		if value == value then
+			return true
+		else
+			return false, "unexpected NaN value"
+		end
+	else
+		return false, string.format("number expected, got %s", valueType)
+	end
+end
+
+--[[**
+	ensures value is NaN
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+function t.nan(value)
+	if value ~= value then
+		return true
+	else
+		return false, "unexpected non-NaN value"
+	end
+end
+
+-- roblox types
+
+--[[**
+	ensures Roblox Axes type
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+t.Axes = primitive("Axes")
+
+--[[**
+	ensures Roblox BrickColor type
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+t.BrickColor = primitive("BrickColor")
+
+--[[**
+	ensures Roblox CFrame type
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+t.CFrame = primitive("CFrame")
+
+--[[**
+	ensures Roblox Color3 type
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+t.Color3 = primitive("Color3")
+
+--[[**
+	ensures Roblox ColorSequence type
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+t.ColorSequence = primitive("ColorSequence")
+
+--[[**
+	ensures Roblox ColorSequenceKeypoint type
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+t.ColorSequenceKeypoint = primitive("ColorSequenceKeypoint")
+
+--[[**
+	ensures Roblox DockWidgetPluginGuiInfo type
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+t.DockWidgetPluginGuiInfo = primitive("DockWidgetPluginGuiInfo")
+
+--[[**
+	ensures Roblox Faces type
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+t.Faces = primitive("Faces")
+
+--[[**
+	ensures Roblox Instance type
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+t.Instance = primitive("Instance")
+
+--[[**
+	ensures Roblox NumberRange type
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+t.NumberRange = primitive("NumberRange")
+
+--[[**
+	ensures Roblox NumberSequence type
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+t.NumberSequence = primitive("NumberSequence")
+
+--[[**
+	ensures Roblox NumberSequenceKeypoint type
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+t.NumberSequenceKeypoint = primitive("NumberSequenceKeypoint")
+
+--[[**
+	ensures Roblox PathWaypoint type
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+t.PathWaypoint = primitive("PathWaypoint")
+
+--[[**
+	ensures Roblox PhysicalProperties type
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+t.PhysicalProperties = primitive("PhysicalProperties")
+
+--[[**
+	ensures Roblox Random type
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+t.Random = primitive("Random")
+
+--[[**
+	ensures Roblox Ray type
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+t.Ray = primitive("Ray")
+
+--[[**
+	ensures Roblox Rect type
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+t.Rect = primitive("Rect")
+
+--[[**
+	ensures Roblox Region3 type
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+t.Region3 = primitive("Region3")
+
+--[[**
+	ensures Roblox Region3int16 type
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+t.Region3int16 = primitive("Region3int16")
+
+--[[**
+	ensures Roblox TweenInfo type
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+t.TweenInfo = primitive("TweenInfo")
+
+--[[**
+	ensures Roblox UDim type
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+t.UDim = primitive("UDim")
+
+--[[**
+	ensures Roblox UDim2 type
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+t.UDim2 = primitive("UDim2")
+
+--[[**
+	ensures Roblox Vector2 type
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+t.Vector2 = primitive("Vector2")
+
+--[[**
+	ensures Roblox Vector3 type
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+t.Vector3 = primitive("Vector3")
+
+--[[**
+	ensures Roblox Vector3int16 type
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+t.Vector3int16 = primitive("Vector3int16")
+
+-- roblox enum types
+
+--[[**
+	ensures Roblox Enum type
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+t.Enum = primitive("Enum")
+
+--[[**
+	ensures Roblox EnumItem type
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+t.EnumItem = primitive("EnumItem")
+
+--[[**
+	ensures Roblox RBXScriptSignal type
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+t.RBXScriptSignal = primitive("RBXScriptSignal")
+
+--[[**
+	ensures Roblox RBXScriptConnection type
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+t.RBXScriptConnection = primitive("RBXScriptConnection")
+
+--[[**
+	ensures value is a given literal value
+
+	@param literal The literal to use
+
+	@returns A function that will return true iff the condition is passed
+**--]]
+function t.literal(...)
+	local size = select("#", ...)
+	if size == 1 then
+		local literal = ...
+		return function(value)
+			if value ~= literal then
+				return false, string.format("expected %s, got %s", tostring(literal), tostring(value))
+			end
+
+			return true
+		end
+	else
+		local literals = {}
+		for i = 1, size do
+			local value = select(i, ...)
+			literals[i] = t.literal(value)
+		end
+
+		return t.union(table.unpack(literals, 1, size))
+	end
+end
+
+--[[**
+	DEPRECATED
+	Please use t.literal
+**--]]
+t.exactly = t.literal
+
+--[[**
+	Returns a t.union of each key in the table as a t.literal
+
+	@param keyTable The table to get keys from
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+function t.keyOf(keyTable)
+	local keys = {}
+	local length = 0
+	for key in pairs(keyTable) do
+		length = length + 1
+		keys[length] = key
+	end
+
+	return t.literal(table.unpack(keys, 1, length))
+end
+
+--[[**
+	Returns a t.union of each value in the table as a t.literal
+
+	@param valueTable The table to get values from
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+function t.valueOf(valueTable)
+	local values = {}
+	local length = 0
+	for _, value in pairs(valueTable) do
+		length = length + 1
+		values[length] = value
+	end
+
+	return t.literal(table.unpack(values, 1, length))
+end
+
+--[[**
+	ensures value is an integer
+
+	@param value The value to check against
+
+	@returns True iff the condition is satisfied, false otherwise
+**--]]
+function t.integer(value)
+	local success, errMsg = t.number(value)
+	if not success then
+		return false, errMsg or ""
+	end
+
+	if value % 1 == 0 then
+		return true
+	else
+		return false, string.format("integer expected, got %s", value)
+	end
+end
+
+--[[**
+	ensures value is a number where min <= value
+
+	@param min The minimum to use
+
+	@returns A function that will return true iff the condition is passed
+**--]]
+function t.numberMin(min)
+	return function(value)
+		local success, errMsg = t.number(value)
+		if not success then
+			return false, errMsg or ""
+		end
+
+		if value >= min then
+			return true
+		else
+			return false, string.format("number >= %s expected, got %s", min, value)
+		end
+	end
+end
+
+--[[**
+	ensures value is a number where value <= max
+
+	@param max The maximum to use
+
+	@returns A function that will return true iff the condition is passed
+**--]]
+function t.numberMax(max)
+	return function(value)
+		local success, errMsg = t.number(value)
+		if not success then
+			return false, errMsg
+		end
+
+		if value <= max then
+			return true
+		else
+			return false, string.format("number <= %s expected, got %s", max, value)
+		end
+	end
+end
+
+--[[**
+	ensures value is a number where min < value
+
+	@param min The minimum to use
+
+	@returns A function that will return true iff the condition is passed
+**--]]
+function t.numberMinExclusive(min)
+	return function(value)
+		local success, errMsg = t.number(value)
+		if not success then
+			return false, errMsg or ""
+		end
+
+		if min < value then
+			return true
+		else
+			return false, string.format("number > %s expected, got %s", min, value)
+		end
+	end
+end
+
+--[[**
+	ensures value is a number where value < max
+
+	@param max The maximum to use
+
+	@returns A function that will return true iff the condition is passed
+**--]]
+function t.numberMaxExclusive(max)
+	return function(value)
+		local success, errMsg = t.number(value)
+		if not success then
+			return false, errMsg or ""
+		end
+
+		if value < max then
+			return true
+		else
+			return false, string.format("number < %s expected, got %s", max, value)
+		end
+	end
+end
+
+--[[**
+	ensures value is a number where value > 0
+
+	@returns A function that will return true iff the condition is passed
+**--]]
+t.numberPositive = t.numberMinExclusive(0)
+
+--[[**
+	ensures value is a number where value < 0
+
+	@returns A function that will return true iff the condition is passed
+**--]]
+t.numberNegative = t.numberMaxExclusive(0)
+
+--[[**
+	ensures value is a number where min <= value <= max
+
+	@param min The minimum to use
+	@param max The maximum to use
+
+	@returns A function that will return true iff the condition is passed
+**--]]
+function t.numberConstrained(min, max)
+	assert(t.number(min) and t.number(max))
+	local minCheck = t.numberMin(min)
+	local maxCheck = t.numberMax(max)
+
+	return function(value)
+		local minSuccess, minErrMsg = minCheck(value)
+		if not minSuccess then
+			return false, minErrMsg or ""
+		end
+
+		local maxSuccess, maxErrMsg = maxCheck(value)
+		if not maxSuccess then
+			return false, maxErrMsg or ""
+		end
+
+		return true
+	end
+end
+
+--[[**
+	ensures value is a number where min < value < max
+
+	@param min The minimum to use
+	@param max The maximum to use
+
+	@returns A function that will return true iff the condition is passed
+**--]]
+function t.numberConstrainedExclusive(min, max)
+	assert(t.number(min) and t.number(max))
+	local minCheck = t.numberMinExclusive(min)
+	local maxCheck = t.numberMaxExclusive(max)
+
+	return function(value)
+		local minSuccess, minErrMsg = minCheck(value)
+		if not minSuccess then
+			return false, minErrMsg or ""
+		end
+
+		local maxSuccess, maxErrMsg = maxCheck(value)
+		if not maxSuccess then
+			return false, maxErrMsg or ""
+		end
+
+		return true
+	end
+end
+
+--[[**
+	ensures value matches string pattern
+
+	@param string pattern to check against
+
+	@returns A function that will return true iff the condition is passed
+**--]]
+function t.match(pattern)
+	assert(t.string(pattern))
+	return function(value)
+		local stringSuccess, stringErrMsg = t.string(value)
+		if not stringSuccess then
+			return false, stringErrMsg
+		end
+
+		if string.match(value, pattern) == nil then
+			return false, string.format("%q failed to match pattern %q", value, pattern)
+		end
+
+		return true
+	end
+end
+
+--[[**
+	ensures value is either nil or passes check
+
+	@param check The check to use
+
+	@returns A function that will return true iff the condition is passed
+**--]]
+function t.optional(check)
+	assert(t.callback(check))
+	return function(value)
+		if value == nil then
+			return true
+		end
+
+		local success, errMsg = check(value)
+		if success then
+			return true
+		else
+			return false, string.format("(optional) %s", errMsg or "")
+		end
+	end
+end
+
+--[[**
+	matches given tuple against tuple type definition
+
+	@param ... The type definition for the tuples
+
+	@returns A function that will return true iff the condition is passed
+**--]]
+function t.tuple(...)
+	local checks = { ... }
+	return function(...)
+		local args = { ... }
+		for i, check in ipairs(checks) do
+			local success, errMsg = check(args[i])
+			if success == false then
+				return false, string.format("Bad tuple index #%s:\n\t%s", i, errMsg or "")
+			end
+		end
+
+		return true
+	end
+end
+
+--[[**
+	ensures all keys in given table pass check
+
+	@param check The function to use to check the keys
+
+	@returns A function that will return true iff the condition is passed
+**--]]
+function t.keys(check)
+	assert(t.callback(check))
+	return function(value)
+		local tableSuccess, tableErrMsg = t.table(value)
+		if tableSuccess == false then
+			return false, tableErrMsg or ""
+		end
+
+		for key in pairs(value) do
+			local success, errMsg = check(key)
+			if success == false then
+				return false, string.format("bad key %s:\n\t%s", tostring(key), errMsg or "")
+			end
+		end
+
+		return true
+	end
+end
+
+--[[**
+	ensures all values in given table pass check
+
+	@param check The function to use to check the values
+
+	@returns A function that will return true iff the condition is passed
+**--]]
+function t.values(check)
+	assert(t.callback(check))
+	return function(value)
+		local tableSuccess, tableErrMsg = t.table(value)
+		if tableSuccess == false then
+			return false, tableErrMsg or ""
+		end
+
+		for key, val in pairs(value) do
+			local success, errMsg = check(val)
+			if success == false then
+				return false, string.format("bad value for key %s:\n\t%s", tostring(key), errMsg or "")
+			end
+		end
+
+		return true
+	end
+end
+
+--[[**
+	ensures value is a table and all keys pass keyCheck and all values pass valueCheck
+
+	@param keyCheck The function to use to check the keys
+	@param valueCheck The function to use to check the values
+
+	@returns A function that will return true iff the condition is passed
+**--]]
+function t.map(keyCheck, valueCheck)
+	assert(t.callback(keyCheck), t.callback(valueCheck))
+	local keyChecker = t.keys(keyCheck)
+	local valueChecker = t.values(valueCheck)
+
+	return function(value)
+		local keySuccess, keyErr = keyChecker(value)
+		if not keySuccess then
+			return false, keyErr or ""
+		end
+
+		local valueSuccess, valueErr = valueChecker(value)
+		if not valueSuccess then
+			return false, valueErr or ""
+		end
+
+		return true
+	end
+end
+
+--[[**
+	ensures value is a table and all keys pass valueCheck and all values are true
+
+	@param valueCheck The function to use to check the values
+
+	@returns A function that will return true iff the condition is passed
+**--]]
+function t.set(valueCheck)
+	return t.map(valueCheck, t.literal(true))
+end
+
+do
+	local arrayKeysCheck = t.keys(t.integer)
+--[[**
+		ensures value is an array and all values of the array match check
+
+		@param check The check to compare all values with
+
+		@returns A function that will return true iff the condition is passed
+	**--]]
+	function t.array(check)
+		assert(t.callback(check))
+		local valuesCheck = t.values(check)
+
+		return function(value)
+			local keySuccess, keyErrMsg = arrayKeysCheck(value)
+			if keySuccess == false then
+				return false, string.format("[array] %s", keyErrMsg or "")
+			end
+
+			-- # is unreliable for sparse arrays
+			-- Count upwards using ipairs to avoid false positives from the behavior of #
+			local arraySize = 0
+
+			for _ in ipairs(value) do
+				arraySize = arraySize + 1
+			end
+
+			for key in pairs(value) do
+				if key < 1 or key > arraySize then
+					return false, string.format("[array] key %s must be sequential", tostring(key))
+				end
+			end
+
+			local valueSuccess, valueErrMsg = valuesCheck(value)
+			if not valueSuccess then
+				return false, string.format("[array] %s", valueErrMsg or "")
+			end
+
+			return true
+		end
+	end
+
+--[[**
+		ensures value is an array of a strict makeup and size
+
+		@param check The check to compare all values with
+
+		@returns A function that will return true iff the condition is passed
+	**--]]
+	function t.strictArray(...)
+		local valueTypes = { ... }
+		assert(t.array(t.callback)(valueTypes))
+
+		return function(value)
+			local keySuccess, keyErrMsg = arrayKeysCheck(value)
+			if keySuccess == false then
+				return false, string.format("[strictArray] %s", keyErrMsg or "")
+			end
+
+			-- If there's more than the set array size, disallow
+			if #valueTypes < #value then
+				return false, string.format("[strictArray] Array size exceeds limit of %d", #valueTypes)
+			end
+
+			for idx, typeFn in pairs(valueTypes) do
+				local typeSuccess, typeErrMsg = typeFn(value[idx])
+				if not typeSuccess then
+					return false, string.format("[strictArray] Array index #%d - %s", idx, typeErrMsg)
+				end
+			end
+
+			return true
+		end
+	end
+end
+
+do
+	local callbackArray = t.array(t.callback)
+--[[**
+		creates a union type
+
+		@param ... The checks to union
+
+		@returns A function that will return true iff the condition is passed
+	**--]]
+	function t.union(...)
+		local checks = { ... }
+		assert(callbackArray(checks))
+
+		return function(value)
+			for _, check in ipairs(checks) do
+				if check(value) then
+					return true
+				end
+			end
+
+			return false, "bad type for union"
+		end
+	end
+
+--[[**
+		Alias for t.union
+	**--]]
+	t.some = t.union
+
+--[[**
+		creates an intersection type
+
+		@param ... The checks to intersect
+
+		@returns A function that will return true iff the condition is passed
+	**--]]
+	function t.intersection(...)
+		local checks = { ... }
+		assert(callbackArray(checks))
+
+		return function(value)
+			for _, check in ipairs(checks) do
+				local success, errMsg = check(value)
+				if not success then
+					return false, errMsg or ""
+				end
+			end
+
+			return true
+		end
+	end
+
+--[[**
+		Alias for t.intersection
+	**--]]
+	t.every = t.intersection
+end
+
+do
+	local checkInterface = t.map(t.any, t.callback)
+--[[**
+		ensures value matches given interface definition
+
+		@param checkTable The interface definition
+
+		@returns A function that will return true iff the condition is passed
+	**--]]
+	function t.interface(checkTable)
+		assert(checkInterface(checkTable))
+		return function(value)
+			local tableSuccess, tableErrMsg = t.table(value)
+			if tableSuccess == false then
+				return false, tableErrMsg or ""
+			end
+
+			for key, check in pairs(checkTable) do
+				local success, errMsg = check(value[key])
+				if success == false then
+					return false, string.format("[interface] bad value for %s:\n\t%s", tostring(key), errMsg or "")
+				end
+			end
+
+			return true
+		end
+	end
+
+--[[**
+		ensures value matches given interface definition strictly
+
+		@param checkTable The interface definition
+
+		@returns A function that will return true iff the condition is passed
+	**--]]
+	function t.strictInterface(checkTable)
+		assert(checkInterface(checkTable))
+		return function(value)
+			local tableSuccess, tableErrMsg = t.table(value)
+			if tableSuccess == false then
+				return false, tableErrMsg or ""
+			end
+
+			for key, check in pairs(checkTable) do
+				local success, errMsg = check(value[key])
+				if success == false then
+					return false, string.format("[interface] bad value for %s:\n\t%s", tostring(key), errMsg or "")
+				end
+			end
+
+			for key in pairs(value) do
+				if not checkTable[key] then
+					return false, string.format("[interface] unexpected field %q", tostring(key))
+				end
+			end
+
+			return true
+		end
+	end
+end
+
+--[[**
+	ensure value is an Instance and it's ClassName matches the given ClassName
+
+	@param className The class name to check for
+
+	@returns A function that will return true iff the condition is passed
+**--]]
+function t.instanceOf(className, childTable)
+	assert(t.string(className))
+
+	local childrenCheck
+	if childTable ~= nil then
+		childrenCheck = t.children(childTable)
+	end
+
+	return function(value)
+		local instanceSuccess, instanceErrMsg = t.Instance(value)
+		if not instanceSuccess then
+			return false, instanceErrMsg or ""
+		end
+
+		if value.ClassName ~= className then
+			return false, string.format("%s expected, got %s", className, value.ClassName)
+		end
+
+		if childrenCheck then
+			local childrenSuccess, childrenErrMsg = childrenCheck(value)
+			if not childrenSuccess then
+				return false, childrenErrMsg
+			end
+		end
+
+		return true
+	end
+end
+
+t.instance = t.instanceOf
+
+--[[**
+	ensure value is an Instance and it's ClassName matches the given ClassName by an IsA comparison
+
+	@param className The class name to check for
+
+	@returns A function that will return true iff the condition is passed
+**--]]
+function t.instanceIsA(className, childTable)
+	assert(t.string(className))
+
+	local childrenCheck
+	if childTable ~= nil then
+		childrenCheck = t.children(childTable)
+	end
+
+	return function(value)
+		local instanceSuccess, instanceErrMsg = t.Instance(value)
+		if not instanceSuccess then
+			return false, instanceErrMsg or ""
+		end
+
+		if not value:IsA(className) then
+			return false, string.format("%s expected, got %s", className, value.ClassName)
+		end
+
+		if childrenCheck then
+			local childrenSuccess, childrenErrMsg = childrenCheck(value)
+			if not childrenSuccess then
+				return false, childrenErrMsg
+			end
+		end
+
+		return true
+	end
+end
+
+--[[**
+	ensures value is an enum of the correct type
+
+	@param enum The enum to check
+
+	@returns A function that will return true iff the condition is passed
+**--]]
+function t.enum(enum)
+	assert(t.Enum(enum))
+	return function(value)
+		local enumItemSuccess, enumItemErrMsg = t.EnumItem(value)
+		if not enumItemSuccess then
+			return false, enumItemErrMsg
+		end
+
+		if value.EnumType == enum then
+			return true
+		else
+			return false, string.format("enum of %s expected, got enum of %s", tostring(enum), tostring(value.EnumType))
+		end
+	end
+end
+
+do
+	local checkWrap = t.tuple(t.callback, t.callback)
+
+--[[**
+		wraps a callback in an assert with checkArgs
+
+		@param callback The function to wrap
+		@param checkArgs The functon to use to check arguments in the assert
+
+		@returns A function that first asserts using checkArgs and then calls callback
+	**--]]
+	function t.wrap(callback, checkArgs)
+		assert(checkWrap(callback, checkArgs))
+		return function(...)
+			assert(checkArgs(...))
+			return callback(...)
+		end
+	end
+end
+
+--[[**
+	asserts a given check
+
+	@param check The function to wrap with an assert
+
+	@returns A function that simply wraps the given check in an assert
+**--]]
+function t.strict(check)
+	return function(...)
+		assert(check(...))
+	end
+end
+
+do
+	local checkChildren = t.map(t.string, t.callback)
+
+--[[**
+		Takes a table where keys are child names and values are functions to check the children against.
+		Pass an instance tree into the function.
+		If at least one child passes each check, the overall check passes.
+
+		Warning! If you pass in a tree with more than one child of the same name, this function will always return false
+
+		@param checkTable The table to check against
+
+		@returns A function that checks an instance tree
+	**--]]
+	function t.children(checkTable)
+		assert(checkChildren(checkTable))
+
+		return function(value)
+			local instanceSuccess, instanceErrMsg = t.Instance(value)
+			if not instanceSuccess then
+				return false, instanceErrMsg or ""
+			end
+
+			local childrenByName = {}
+			for _, child in ipairs(value:GetChildren()) do
+				local name = child.Name
+				if checkTable[name] then
+					if childrenByName[name] then
+						return false, string.format("Cannot process multiple children with the same name %q", name)
+					end
+
+					childrenByName[name] = child
+				end
+			end
+
+			for name, check in pairs(checkTable) do
+				local success, errMsg = check(childrenByName[name])
+				if not success then
+					return false, string.format("[%s.%s] %s", value:GetFullName(), name, errMsg or "")
+				end
+			end
+
+			return true
+		end
+	end
+end
+
+return t
+
+
+-- Script
+-- Locate : Workspace.Script
+
+wait(3)
+i = 0
+while (i < 1) do
+	wait(0.1)
+	game.Workspace.cover.Transparency = i
+	i = i + 0.03
+end
+game.Workspace.cover.CanCollide = false
+
+-- ts
+-- Locate : Packages.Llama.isEmpty.ts
+
+-- t: a runtime typechecker for Roblox
+
+-- regular lua compatibility
+local typeof = typeof or type
+
+local function primitive(typeName)
+	return function(value)
+		local valueType = typeof(value)
+		if valueType == typeName then
+			return true
+		else
+			return false
+		end
+	end
+end
+
+local t = {}
+
+function t.any(value)
+	if value ~= nil then
+		return true
+	else
+		return false
+	end
+end
+
+--Lua primitives
+
+t.boolean = primitive("boolean")
+t.thread = primitive("thread")
+t.callback = primitive("function")
+t["function"] = t.callback
+t.none = primitive("nil")
+t["nil"] = t.none
+t.string = primitive("string")
+t.table = primitive("table")
+t.userdata = primitive("userdata")
+
+function t.number(value)
+	local valueType = typeof(value)
+	if valueType == "number" then
+		if value == value then
+			return true
+		else
+			return false
+		end
+	else
+		return false
+	end
+end
+
+function t.nan(value)
+	if value ~= value then
+		return true
+	else
+		return false
+	end
+end
+
+-- roblox types
+
+t.Axes = primitive("Axes")
+t.BrickColor = primitive("BrickColor")
+t.CFrame = primitive("CFrame")
+t.Color3 = primitive("Color3")
+t.ColorSequence = primitive("ColorSequence")
+t.ColorSequenceKeypoint = primitive("ColorSequenceKeypoint")
+t.DockWidgetPluginGuiInfo = primitive("DockWidgetPluginGuiInfo")
+t.Faces = primitive("Faces")
+t.Instance = primitive("Instance")
+t.NumberRange = primitive("NumberRange")
+t.NumberSequence = primitive("NumberSequence")
+t.NumberSequenceKeypoint = primitive("NumberSequenceKeypoint")
+t.PathWaypoint = primitive("PathWaypoint")
+t.PhysicalProperties = primitive("PhysicalProperties")
+t.Random = primitive("Random")
+t.Ray = primitive("Ray")
+t.Rect = primitive("Rect")
+t.Region3 = primitive("Region3")
+t.Region3int16 = primitive("Region3int16")
+t.TweenInfo = primitive("TweenInfo")
+t.UDim = primitive("UDim")
+t.UDim2 = primitive("UDim2")
+t.Vector2 = primitive("Vector2")
+t.Vector3 = primitive("Vector3")
+t.Vector3int16 = primitive("Vector3int16")
+t.Enum = primitive("Enum")
+t.EnumItem = primitive("EnumItem")
+t.RBXScriptSignal = primitive("RBXScriptSignal")
+t.RBXScriptConnection = primitive("RBXScriptConnection")
+
+function t.literal(...)
+	local size = select("#", ...)
+	if size == 1 then
+		local literal = ...
+		return function(value)
+			if value ~= literal then
+				return false
+			end
+
+			return true
+		end
+	else
+		local literals = {}
+		for i = 1, size do
+			local value = select(i, ...)
+			literals[i] = t.literal(value)
+		end
+
+		return t.union(table.unpack(literals, 1, size))
+	end
+end
+
+t.exactly = t.literal
+
+function t.keyOf(keyTable)
+	local keys = {}
+	local length = 0
+	for key in pairs(keyTable) do
+		length = length + 1
+		keys[length] = key
+	end
+
+	return t.literal(table.unpack(keys, 1, length))
+end
+
+function t.valueOf(valueTable)
+	local values = {}
+	local length = 0
+	for _, value in pairs(valueTable) do
+		length = length + 1
+		values[length] = value
+	end
+
+	return t.literal(table.unpack(values, 1, length))
+end
+
+function t.integer(value)
+	local success = t.number(value)
+	if not success then
+		return false
+	end
+
+	if value % 1 == 0 then
+		return true
+	else
+		return false
+	end
+end
+
+function t.numberMin(min)
+	return function(value)
+		local success = t.number(value)
+		if not success then
+			return false
+		end
+		if value >= min then
+			return true
+		else
+			return false
+		end
+	end
+end
+
+function t.numberMax(max)
+	return function(value)
+		local success = t.number(value)
+		if not success then
+			return false
+		end
+		if value <= max then
+			return true
+		else
+			return false
+		end
+	end
+end
+
+function t.numberMinExclusive(min)
+	return function(value)
+		local success = t.number(value)
+		if not success then
+			return false
+		end
+		if min < value then
+			return true
+		else
+			return false
+		end
+	end
+end
+
+function t.numberMaxExclusive(max)
+	return function(value)
+		local success = t.number(value)
+		if not success then
+			return false
+		end
+		if value < max then
+			return true
+		else
+			return false
+		end
+	end
+end
+
+t.numberPositive = t.numberMinExclusive(0)
+t.numberNegative = t.numberMaxExclusive(0)
+
+function t.numberConstrained(min, max)
+	assert(t.number(min) and t.number(max))
+	local minCheck = t.numberMin(min)
+	local maxCheck = t.numberMax(max)
+	return function(value)
+		local minSuccess = minCheck(value)
+		if not minSuccess then
+			return false
+		end
+
+		local maxSuccess = maxCheck(value)
+		if not maxSuccess then
+			return false
+		end
+
+		return true
+	end
+end
+
+function t.numberConstrainedExclusive(min, max)
+	assert(t.number(min) and t.number(max))
+	local minCheck = t.numberMinExclusive(min)
+	local maxCheck = t.numberMaxExclusive(max)
+	return function(value)
+		local minSuccess = minCheck(value)
+		if not minSuccess then
+			return false
+		end
+
+		local maxSuccess = maxCheck(value)
+		if not maxSuccess then
+			return false
+		end
+
+		return true
+	end
+end
+
+function t.match(pattern)
+	assert(t.string(pattern))
+	return function(value)
+		local stringSuccess = t.string(value)
+		if not stringSuccess then
+			return false
+		end
+
+		if string.match(value, pattern) == nil then
+			return false
+		end
+
+		return true
+	end
+end
+
+function t.optional(check)
+	assert(t.callback(check))
+	return function(value)
+		if value == nil then
+			return true
+		end
+		local success = check(value)
+		if success then
+			return true
+		else
+			return false
+		end
+	end
+end
+
+function t.tuple(...)
+	local checks = { ... }
+	return function(...)
+		local args = { ... }
+		for i, check in ipairs(checks) do
+			local success = check(args[i])
+			if success == false then
+				return false
+			end
+		end
+
+		return true
+	end
+end
+
+function t.keys(check)
+	assert(t.callback(check))
+	return function(value)
+		local tableSuccess = t.table(value)
+		if tableSuccess == false then
+			return false
+		end
+
+		for key in pairs(value) do
+			local success = check(key)
+			if success == false then
+				return false
+			end
+		end
+
+		return true
+	end
+end
+
+function t.values(check)
+	assert(t.callback(check))
+	return function(value)
+		local tableSuccess = t.table(value)
+		if tableSuccess == false then
+			return false
+		end
+
+		for _, val in pairs(value) do
+			local success = check(val)
+			if success == false then
+				return false
+			end
+		end
+
+		return true
+	end
+end
+
+function t.map(keyCheck, valueCheck)
+	assert(t.callback(keyCheck), t.callback(valueCheck))
+	local keyChecker = t.keys(keyCheck)
+	local valueChecker = t.values(valueCheck)
+	return function(value)
+		local keySuccess = keyChecker(value)
+		if not keySuccess then
+			return false
+		end
+
+		local valueSuccess = valueChecker(value)
+		if not valueSuccess then
+			return false
+		end
+
+		return true
+	end
+end
+
+function t.set(valueCheck)
+	return t.map(valueCheck, t.literal(true))
+end
+
+do
+	local arrayKeysCheck = t.keys(t.integer)
+
+	function t.array(check)
+		assert(t.callback(check))
+		local valuesCheck = t.values(check)
+		return function(value)
+			local keySuccess = arrayKeysCheck(value)
+			if keySuccess == false then
+				return false
+			end
+
+			-- # is unreliable for sparse arrays
+			-- Count upwards using ipairs to avoid false positives from the behavior of #
+			local arraySize = 0
+
+			for _ in ipairs(value) do
+				arraySize = arraySize + 1
+			end
+
+			for key in pairs(value) do
+				if key < 1 or key > arraySize then
+					return false
+				end
+			end
+
+			local valueSuccess = valuesCheck(value)
+			if not valueSuccess then
+				return false
+			end
+
+			return true
+		end
+	end
+
+	function t.strictArray(...)
+		local valueTypes = { ... }
+		assert(t.array(t.callback)(valueTypes))
+
+		return function(value)
+			local keySuccess = arrayKeysCheck(value)
+			if keySuccess == false then
+				return false
+			end
+
+			-- If there's more than the set array size, disallow
+			if #valueTypes < #value then
+				return false
+			end
+
+			for idx, typeFn in pairs(valueTypes) do
+				local typeSuccess = typeFn(value[idx])
+				if not typeSuccess then
+					return false
+				end
+			end
+
+			return true
+		end
+	end
+end
+
+do
+	local callbackArray = t.array(t.callback)
+
+	function t.union(...)
+		local checks = { ... }
+		assert(callbackArray(checks))
+
+		return function(value)
+			for _, check in ipairs(checks) do
+				if check(value) then
+					return true
+				end
+			end
+
+			return false
+		end
+	end
+
+	function t.intersection(...)
+		local checks = { ... }
+		assert(callbackArray(checks))
+
+		return function(value)
+			for _, check in ipairs(checks) do
+				local success = check(value)
+				if not success then
+					return false
+				end
+			end
+
+			return true
+		end
+	end
+end
+
+do
+	local checkInterface = t.map(t.any, t.callback)
+
+	function t.interface(checkTable)
+		assert(checkInterface(checkTable))
+		return function(value)
+			local tableSuccess = t.table(value)
+			if tableSuccess == false then
+				return false
+			end
+
+			for key, check in pairs(checkTable) do
+				local success = check(value[key])
+				if success == false then
+					return false
+				end
+			end
+			return true
+		end
+	end
+
+	function t.strictInterface(checkTable)
+		assert(checkInterface(checkTable))
+		return function(value)
+			local tableSuccess = t.table(value)
+			if tableSuccess == false then
+				return false
+			end
+
+			for key, check in pairs(checkTable) do
+				local success = check(value[key])
+				if success == false then
+					return false
+				end
+			end
+
+			for key in pairs(value) do
+				if not checkTable[key] then
+					return false
+				end
+			end
+
+			return true
+		end
+	end
+end
+
+function t.instanceOf(className)
+	assert(t.string(className))
+
+	return function(value)
+		local instanceSuccess = t.Instance(value)
+		if not instanceSuccess then
+			return false
+		end
+
+		if value.ClassName ~= className then
+			return false
+		end
+
+		return true
+	end
+end
+
+t.instance = t.instanceOf
+
+function t.instanceIsA(className)
+	assert(t.string(className))
+
+	return function(value)
+		local instanceSuccess = t.Instance(value)
+		if not instanceSuccess then
+			return false
+		end
+
+		if not value:IsA(className) then
+			return false
+		end
+
+		return true
+	end
+end
+
+function t.enum(enum)
+	assert(t.Enum(enum))
+	return function(value)
+		local enumItemSuccess = t.EnumItem(value)
+		if not enumItemSuccess then
+			return false
+		end
+
+		if value.EnumType == enum then
+			return true
+		else
+			return false
+		end
+	end
+end
+
+do
+	local checkWrap = t.tuple(t.callback, t.callback)
+
+	function t.wrap(callback, checkArgs)
+		assert(checkWrap(callback, checkArgs))
+		return function(...)
+			assert(checkArgs(...))
+			return callback(...)
+		end
+	end
+end
+
+function t.strict(check)
+	return function(...)
+		assert(check(...))
+	end
+end
+
+do
+	local checkChildren = t.map(t.string, t.callback)
+	function t.children(checkTable)
+		assert(checkChildren(checkTable))
+
+		return function(value)
+			local instanceSuccess = t.Instance(value)
+			if not instanceSuccess then
+				return false
+			end
+
+			local childrenByName = {}
+			for _, child in ipairs(value:GetChildren()) do
+				local name = child.Name
+				if checkTable[name] then
+					if childrenByName[name] then
+						return false
+					end
+
+					childrenByName[name] = child
+				end
+			end
+
+			for name, check in pairs(checkTable) do
+				local success = check(childrenByName[name])
+				if not success then
+					return false
+				end
+			end
+
+			return true
+		end
+	end
+end
+
+return { t = t }
+
+
+-- Script
+-- Locate : Workspace.Script
+
+wait(3)
+i = 0
+while (i < 1) do
+	wait(0.1)
+	game.Workspace.cover.Transparency = i
+	i = i + 0.03
+end
+game.Workspace.cover.CanCollide = false
