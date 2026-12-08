@@ -1,0 +1,4940 @@
+--------------------------------------------------
+-- MainClient
+-- StarterCharacterScripts.MainClient
+--------------------------------------------------
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local GuiService = game:GetService("GuiService")
+local CollectionService = game:GetService("CollectionService")	
+
+
+local player = Players.LocalPlayer
+local mouse = player:GetMouse()
+local camera = workspace.CurrentCamera
+
+local AnimationFolder = ReplicatedStorage
+	:WaitForChild("Animation")
+
+local PunchFolder = AnimationFolder
+	:WaitForChild("Punch")
+
+local AnimateFolder = AnimationFolder
+	:WaitForChild("Animate")
+
+local CombatRemote = ReplicatedStorage
+	:WaitForChild("Remote")
+	:WaitForChild("Combat")
+	:WaitForChild("CombatEvent")
+
+local ObjectRemote = ReplicatedStorage	
+	:WaitForChild("Remote")
+	:WaitForChild("Object")
+	:WaitForChild("ObjectEvent")
+
+local MyAnimation = require(AnimationFolder
+	:WaitForChild("CodeAnimate")
+	:WaitForChild("Function")
+	:WaitForChild("MyAnimation"))
+
+local ConsumeItemRemote = ReplicatedStorage
+	:WaitForChild("Remote")
+	:WaitForChild("Inventory")
+	:WaitForChild("ConsumeItem")
+
+local crouchIdleData = require(AnimationFolder.CodeAnimate.Animate.crouchIdel)
+local crouchWalkData = require(AnimationFolder.CodeAnimate.Animate.crouchWalk)
+local ResponUi = require(ReplicatedStorage:WaitForChild("ResponsiveUI"))
+
+local ItemModule = require(game.ReplicatedStorage.ItemsModule)
+-- Type = ItemModule[Model].Type == "Fixed" or "Terrier"
+
+local TWEEN_TIME_SHIFTLOCK = 0.25
+local PUNCH_COOLDOWN = 1.0
+local CRAWL_SPEED = 5
+local NORMAL_SPEED = 12
+local RUNNING_SPEED = 25
+local SHIFTLOCK_OFFSET = Vector3.new(1.5, 0.25, -1.8)
+
+local CrawlCooldown = 1
+local CrawlCoolBol = false
+
+local Shiftlock_CombatCool = false
+
+local StandardJumpPower = 45
+local RUN_ANIMATION_ID = 131235896815811
+
+local MouseIconImg = "rbxassetid://8541193854"
+mouse.Icon = MouseIconImg
+
+local tweenInfo = TweenInfo.new(TWEEN_TIME_SHIFTLOCK, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+
+local syncCombatToolState
+
+local character, humanoid, animator, rootPart
+local trEquip, trIdle, trSwing1, trSwing2, trSwing3
+local newTrCIdle, newTrCMove
+local RAnimation
+
+local currentTween = nil
+local currentSpeedTween = nil
+local combatActive = false
+local pCooldownGlobal = 0
+local punchCount = 1
+local isCrawling = false
+local isMoving = false
+local Running = false
+local RunBool = true
+
+-- MOBILE PUBG SPRINT
+local MobileJoystickSprint = false
+local MobileSprintButtonHeld = false
+local MobileSprintActive = false
+
+local aimConnection = nil
+local crawlConnection = nil
+
+local PreviewVisible = false
+
+local TerrierPreviewY = nil
+
+local originalC0 = {}
+
+local RunNumber = RUNNING_SPEED / NORMAL_SPEED
+local RunTweenNumber = Instance.new("NumberValue")
+RunTweenNumber.Value = 0
+
+local TweenNumbr
+
+local isTouchDevice = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
+
+
+
+local function updatePlacementVisibility(Model)
+	if not Model:IsA("Model") then return end
+
+	-- Server proxy ซ่อนไว้ทุก Client แต่เก็บไว้ให้ Server ใช้ตรวจสอบ
+	if Model:GetAttribute("ServerPlacementProxy") == true then
+		for _, Part in ipairs(Model:GetDescendants()) do
+			if Part:IsA("BasePart") then
+				Part.LocalTransparencyModifier = 1
+				Part.CanQuery = false
+				Part.CanCollide = false
+				Part.CanTouch = false
+			end
+		end
+		return
+	end
+
+	-- วัตถุที่ Client สร้างจากผลอนุมัติ ต้องมองเห็นได้ทุกคน
+	if Model:GetAttribute("ClientPlacementVisual") == true then
+		for _, Part in ipairs(Model:GetDescendants()) do
+			if Part:IsA("BasePart") then
+				Part.LocalTransparencyModifier = 0
+				Part.CanQuery = true
+			end
+		end
+		return
+	end
+
+	-- รองรับ Placement รุ่นเก่าที่ยังใช้ PlacementOwner แบบเดิม
+	local Owner = Model:GetAttribute("PlacementOwner")
+	if not Owner then return end
+
+	for _, Part in ipairs(Model:GetDescendants()) do
+		if Part:IsA("BasePart") then
+			Part.LocalTransparencyModifier =
+				Owner == player.UserId and 0 or 1
+		end
+	end
+end
+
+for _, Model in ipairs(workspace:GetChildren()) do
+	updatePlacementVisibility(Model)
+end
+
+workspace.DescendantAdded:Connect(function(Instance)
+	if Instance:IsA("Model") then
+		task.defer(updatePlacementVisibility, Instance)
+	end
+end)
+
+local ToolAnima = {}
+
+local function stopCombatAnimations()
+	if trIdle and trIdle.IsPlaying then
+		trIdle:Stop(0.1)
+	end
+
+	if trSwing1 and trSwing1.IsPlaying then
+		trSwing1:Stop(0.1)
+	end
+
+	if trSwing2 and trSwing2.IsPlaying then
+		trSwing2:Stop(0.1)
+	end
+
+	if trSwing3 and trSwing3.IsPlaying then
+		trSwing3:Stop(0.1)
+	end
+end
+
+local function stopToolAttackAnimations(Animations)
+	if not Animations then return end
+
+	for _, name in ipairs({"Hit1", "Hit2"}) do
+		local Track = Animations[name]
+
+		if Track and Track.IsPlaying then
+			Track:Stop(0.1)
+		end
+	end
+end
+
+
+local function getEquippedTool()
+	if not character then return nil end
+
+	for _, Child in ipairs(character:GetChildren()) do
+		if Child:IsA("Tool") then
+			return Child
+		end
+	end
+
+	return nil
+end
+
+
+local function updateCombatByTool()
+	if not character or not humanoid or humanoid.Health <= 0 then
+		return
+	end
+
+	local HeldTool = getEquippedTool()
+
+	local HasValidTool = HeldTool ~= nil
+		and HeldTool:GetAttribute("Tool") ~= nil
+
+	local CurrentCombat = player:GetAttribute("Combat")
+
+	-- ถือ Tool และยังไม่ได้เข้า Combat
+	if HasValidTool and CurrentCombat ~= true then
+		CombatRemote:FireServer("Pressing Q")
+	end
+end
+
+--------------------------------------------------
+-- GET ITEM CONFIG
+--------------------------------------------------
+
+local function getItemConfig(ItemName)
+
+	if typeof(ItemModule) ~= "table" then
+		return nil
+	end
+
+	if typeof(ItemModule[ItemName]) == "table" then
+		return ItemModule[ItemName]
+	end
+
+	if typeof(ItemModule.Items) == "table"
+		and typeof(ItemModule.Items[ItemName]) == "table" then
+
+		return ItemModule.Items[ItemName]
+	end
+
+	return nil
+end
+
+--------------------------------------------------
+-- GET DROP CONFIG FROM MODULE
+--------------------------------------------------
+
+
+local function getDropConfig(Tool)
+
+	if not Tool or not Tool:IsA("Tool") then
+		return nil
+	end
+
+	local ItemInfo = getItemConfig(Tool.Name)
+
+	if not ItemInfo then
+		warn("ไม่พบ ItemsModule Config:", Tool.Name)
+		return nil
+	end
+
+	local IsPlacement =
+		ItemInfo.Placement == true
+		or ItemInfo.Placemet == true
+
+	local MaxBatch = IsPlacement and 5 or 1
+
+	local AmountObj = Tool:FindFirstChild("Amout", true)
+
+	local Available = 1
+
+	if AmountObj then
+
+		if not AmountObj:IsA("IntValue") then
+			return nil
+		end
+
+		Available = AmountObj.Value
+	end
+
+	if Available <= 0 then
+		return nil
+	end
+
+	return {
+		ItemInfo = ItemInfo,
+		IsPlacement = IsPlacement,
+		MaxBatch = MaxBatch,
+		Available = Available
+	}
+end
+
+
+local function checkCombatTool()
+
+	local HeldTool = getEquippedTool()
+
+	if not HeldTool then
+		return "NoTool"
+	end
+
+	local ToolType = HeldTool:GetAttribute("Tool")
+
+	if ToolType == "Item" then
+		return "NeedItemPlacement"
+	end
+
+	return "CanAttack"
+end
+
+local function stopToolAnimations()
+	for _, animations in pairs(ToolAnima) do
+		for _, track in pairs(animations) do
+			if track.IsPlaying then
+				track:Stop(0.15)
+			end
+		end
+	end
+end
+
+
+--------------------------------------------------------------------------------
+-- PICKUP SYSTEM (PC)
+--------------------------------------------------------------------------------
+
+local SharedDropRemote = ReplicatedStorage
+	:WaitForChild("Remote")
+	:WaitForChild("Inventory")
+	:WaitForChild("SharedDrop")
+
+local PICKUP_DISTANCE = 12
+local PICKUP_KEY = Enum.KeyCode.E
+
+local LastPickup = 0
+local TargetDrop = nil
+
+local DropHighlight = Instance.new("Highlight")
+DropHighlight.Name = "DropTargetHighlight"
+DropHighlight.FillColor = Color3.fromRGB(255, 255, 255)
+DropHighlight.OutlineColor = Color3.fromRGB(255, 255, 255)
+DropHighlight.FillTransparency = 1 -- ไม่ลงสีทึบด้านใน
+DropHighlight.OutlineTransparency = 0
+DropHighlight.DepthMode = Enum.HighlightDepthMode.Occluded
+DropHighlight.Enabled = false
+DropHighlight.Parent = workspace
+
+
+--------------------------------------------------------------------------------
+-- DROP TOOL SYSTEM (CLIENT)
+--------------------------------------------------------------------------------
+
+local DropToolRemote = ReplicatedStorage
+	:WaitForChild("Remote")
+	:WaitForChild("Inventory")
+	:WaitForChild("DropTool")
+
+
+local DROP_COOLDOWN = 0.3
+local DROP_KEY = Enum.KeyCode.Backspace
+local LastDrop = 0
+
+local function requestDropTool()
+
+	local CurrentTime = os.clock()
+
+	if not character or not humanoid or humanoid.Health <= 0 then
+		return
+	end
+
+	local HeldTool = getEquippedTool()
+
+	if not HeldTool then
+		return
+	end
+
+	if typeof(HeldTool:GetAttribute("Tool")) ~= "string" then
+		return
+	end
+
+	--------------------------------------------------
+	-- GET CONFIG
+	--------------------------------------------------
+
+	local DropConfig = getDropConfig(HeldTool)
+
+	if not DropConfig then
+		return
+	end
+
+	--------------------------------------------------
+	-- CLIENT COOLDOWN
+	-- Server ยังคงเป็นผู้ตรวจสอบจริง
+	--------------------------------------------------
+
+	local ClientCooldown = DropConfig.IsPlacement
+		and 0.2
+		or 0.85
+
+	if CurrentTime - LastDrop < ClientCooldown then
+		return
+	end
+
+	--------------------------------------------------
+	-- CALCULATE AMOUNT
+	--------------------------------------------------
+
+	local DropAmount = math.min(
+		DropConfig.MaxBatch,
+		DropConfig.Available
+	)
+
+	if DropAmount <= 0 then
+		return
+	end
+
+	--------------------------------------------------
+	-- SEND SERVER
+	--------------------------------------------------
+
+	LastDrop = CurrentTime
+
+	DropToolRemote:FireServer(
+		HeldTool,
+		DropAmount
+	)
+
+	print(
+		"Client Drop:",
+		HeldTool.Name,
+		"x" .. DropAmount
+	)
+end
+
+
+
+local function setDropHighlight(Model)
+	if Model and Model.Parent then
+		DropHighlight.Adornee = Model
+		DropHighlight.Enabled = true
+	else
+		DropHighlight.Adornee = nil
+		DropHighlight.Enabled = false
+	end
+end
+
+--------------------------------------------------
+-- SHARED DROP CLIENT
+--------------------------------------------------
+
+local DropmentFolder = ReplicatedStorage:WaitForChild("Dropment")
+
+local LocalDropFolder = workspace:FindFirstChild("LocalDropment")
+
+if not LocalDropFolder then
+	LocalDropFolder = Instance.new("Folder")
+	LocalDropFolder.Name = "LocalDropment"
+	LocalDropFolder.Parent = workspace
+end
+
+local LocalSharedDrops = {}
+
+-- ป้องกันเก็บ Drop เดิมซ้ำระหว่างรอ Server
+local PendingSharedPickups = {}
+
+--------------------------------------------------
+-- GET DROP TEMPLATE
+--------------------------------------------------
+
+local function GetLocalDropTemplate(Path)
+
+	if typeof(Path) ~= "table" then
+		return nil
+	end
+
+	if #Path == 0 or #Path > 20 then
+		return nil
+	end
+
+	local Current = DropmentFolder
+
+	for _, Name in ipairs(Path) do
+
+		if typeof(Name) ~= "string" then
+			return nil
+		end
+
+		Current = Current:FindFirstChild(Name)
+
+		if not Current then
+			return nil
+		end
+
+	end
+
+	if Current:IsA("Model") or Current:IsA("BasePart") then
+		return Current
+	end
+
+	return nil
+end
+
+--------------------------------------------------
+-- UPDATE LOCAL DROP AMOUNT
+--------------------------------------------------
+
+local function UpdateLocalDrop(DropId, Amount)
+
+	local Clone = LocalSharedDrops[DropId]
+
+	if not Clone or not Clone.Parent then
+		return
+	end
+
+	if typeof(Amount) ~= "number"
+		or Amount ~= Amount
+		or Amount <= 0 then
+
+		return
+	end
+
+	Amount = math.floor(Amount)
+
+	Clone:SetAttribute("Amount", Amount)
+end
+
+--------------------------------------------------
+-- PLACE DROP ON CLIENT TERRAIN
+--------------------------------------------------
+
+local function PositionLocalDrop(Clone, Data)
+
+	local Params = RaycastParams.new()
+
+	Params.FilterType = Enum.RaycastFilterType.Exclude
+	Params.IgnoreWater = true
+
+	local IgnoreList = {
+		LocalDropFolder,
+		Clone
+	}
+
+	for _, OtherPlayer in ipairs(Players:GetPlayers()) do
+
+		if OtherPlayer.Character then
+			table.insert(IgnoreList, OtherPlayer.Character)
+		end
+
+	end
+
+	local PreviewFolder = workspace:FindFirstChild("Preview")
+	local ServerDropFolder = workspace:FindFirstChild("Dropment")
+
+	if PreviewFolder then
+		table.insert(IgnoreList, PreviewFolder)
+	end
+
+	if ServerDropFolder then
+		table.insert(IgnoreList, ServerDropFolder)
+	end
+
+	Params.FilterDescendantsInstances = IgnoreList
+
+	--------------------------------------------------
+	-- RAYCAST TERRAIN
+	--------------------------------------------------
+
+	local Origin = Data.Position + Vector3.new(0, 100, 0)
+
+	local Result = workspace:Raycast(
+		Origin,
+		Vector3.new(0, -500, 0),
+		Params
+	)
+
+	if not Result then
+		return false
+	end
+
+	local GroundPosition = Result.Position
+
+	local YawAngle = Data.YawAngle or 0
+
+	if typeof(YawAngle) ~= "number"
+		or YawAngle ~= YawAngle
+		or YawAngle == math.huge
+		or YawAngle == -math.huge then
+
+		YawAngle = 0
+	end
+
+	local Yaw = CFrame.Angles(0, YawAngle, 0)
+
+	--------------------------------------------------
+	-- MODEL
+	--------------------------------------------------
+
+	if Clone:IsA("Model") then
+
+		local BoxCFrame, BoxSize = Clone:GetBoundingBox()
+		local Pivot = Clone:GetPivot()
+
+		local PivotOffset = Pivot:ToObjectSpace(BoxCFrame)
+
+		local TargetBox = CFrame.new(
+			GroundPosition + Vector3.new(0, BoxSize.Y / 2, 0)
+		) * Yaw
+
+		Clone:PivotTo(
+			TargetBox * PivotOffset:Inverse()
+		)
+
+		--------------------------------------------------
+		-- BASEPART
+		--------------------------------------------------
+
+	elseif Clone:IsA("BasePart") then
+
+		Clone.CFrame = CFrame.new(
+			GroundPosition + Vector3.new(0, Clone.Size.Y / 2, 0)
+		) * Yaw
+
+	end
+
+	return true
+end
+
+--------------------------------------------------
+-- CREATE LOCAL DROP
+--------------------------------------------------
+
+local function CreateLocalDrop(Data)
+
+	if typeof(Data) ~= "table"
+		or typeof(Data.Id) ~= "string"
+		or typeof(Data.ItemName) ~= "string"
+		or typeof(Data.Position) ~= "Vector3"
+		or typeof(Data.Amount) ~= "number"
+		or Data.Amount <= 0 then
+
+		return
+	end
+
+	--------------------------------------------------
+	-- PREVENT DUPLICATE
+	--------------------------------------------------
+
+	if LocalSharedDrops[Data.Id] then
+
+		UpdateLocalDrop(
+			Data.Id,
+			Data.Amount
+		)
+
+		return
+	end
+
+	--------------------------------------------------
+	-- GET TEMPLATE
+	--------------------------------------------------
+
+	local Template = GetLocalDropTemplate(Data.TemplatePath)
+
+	if not Template then
+
+		warn(
+			"ไม่พบ Local Drop Template:",
+			Data.ItemName
+		)
+
+		return
+	end
+
+	--------------------------------------------------
+	-- CLONE
+	--------------------------------------------------
+
+	local Clone = Template:Clone()
+
+	Clone.Name = Data.ItemName
+
+	Clone:SetAttribute("IsDropment", true)
+	Clone:SetAttribute("SharedDropId", Data.Id)
+	Clone:SetAttribute("Amount", math.floor(Data.Amount))
+	Clone:SetAttribute("SharedDropPosition", Data.Position)
+
+	if typeof(Data.Texture) == "string" then
+		Clone:SetAttribute("Texture", Data.Texture)
+	end
+
+	--------------------------------------------------
+	-- CONFIGURE PARTS
+	--------------------------------------------------
+
+	local function ConfigureDropPart(Part)
+
+		-- Client สร้างเพื่อแสดงผลเท่านั้น
+		Part.Anchored = true
+		Part.CanCollide = false
+		Part.CanTouch = false
+		Part.CanQuery = true
+
+	end
+
+	if Clone:IsA("BasePart") then
+
+		ConfigureDropPart(Clone)
+
+	else
+
+		for _, Part in ipairs(Clone:GetDescendants()) do
+
+			if Part:IsA("BasePart") then
+				ConfigureDropPart(Part)
+			end
+
+		end
+
+	end
+
+	--------------------------------------------------
+	-- POSITION BACKUP
+	--------------------------------------------------
+
+	local YawAngle = Data.YawAngle or 0
+
+	Clone:PivotTo(
+		CFrame.new(Data.Position)
+			* CFrame.Angles(0, YawAngle, 0)
+	)
+
+	Clone.Parent = LocalDropFolder
+
+	LocalSharedDrops[Data.Id] = Clone
+
+	--------------------------------------------------
+	-- WAIT FOR CLIENT TERRAIN
+	--------------------------------------------------
+
+	task.spawn(function()
+
+		for Attempt = 1, 40 do
+
+			if not Clone.Parent then
+				return
+			end
+
+			if PositionLocalDrop(Clone, Data) then
+				return
+			end
+
+			task.wait(0.25)
+
+		end
+
+		warn(
+			"ไม่พบพื้นสำหรับวาง Drop:",
+			Data.ItemName,
+			Data.Id
+		)
+
+	end)
+
+end
+
+--------------------------------------------------
+-- REMOVE LOCAL DROP
+--------------------------------------------------
+
+local function RemoveLocalDrop(DropId)
+
+	local Clone = LocalSharedDrops[DropId]
+
+	if not Clone then
+		PendingSharedPickups[DropId] = nil
+		return
+	end
+
+	if TargetDrop == Clone then
+
+		TargetDrop = nil
+
+		setDropHighlight(nil)
+
+	end
+
+	Clone:Destroy()
+
+	LocalSharedDrops[DropId] = nil
+
+	PendingSharedPickups[DropId] = nil
+
+end
+
+--------------------------------------------------
+-- SHARED DROP EVENT
+--------------------------------------------------
+
+SharedDropRemote.OnClientEvent:Connect(function(
+	Action,
+	Value,
+	Extra,
+	Extra2,
+	Extra3,
+	Extra4
+)
+
+	--------------------------------------------------
+	-- SPAWN
+	--------------------------------------------------
+
+	if Action == "Spawn" then
+
+		CreateLocalDrop(Value)
+
+		--------------------------------------------------
+		-- SYNC
+		--------------------------------------------------
+
+	elseif Action == "Sync" then
+
+		if typeof(Value) ~= "table" then
+			return
+		end
+
+		for _, DropData in ipairs(Value) do
+
+			CreateLocalDrop(DropData)
+
+		end
+
+		--------------------------------------------------
+		-- REMOVE
+		--------------------------------------------------
+
+	elseif Action == "Remove" then
+
+		RemoveLocalDrop(Value)
+
+		--------------------------------------------------
+		-- UPDATE AMOUNT
+		--------------------------------------------------
+
+	elseif Action == "Update" then
+
+		UpdateLocalDrop(
+			Value,
+			Extra
+		)
+
+		--------------------------------------------------
+		-- PICKUP RESULT
+		--------------------------------------------------
+
+	elseif Action == "PickupResult" then
+
+		local Success = Value
+		local ItemName = Extra
+		local PickupAmount = Extra2
+		local Reason = Extra3
+		local DropId = Extra4
+
+		--------------------------------------------------
+		-- RELEASE PENDING
+		--------------------------------------------------
+
+		if typeof(DropId) == "string" then
+
+			PendingSharedPickups[DropId] = nil
+
+		end
+
+		--------------------------------------------------
+		-- RESULT
+		--------------------------------------------------
+
+		if Success == true then
+
+			print(
+				"เก็บสำเร็จ:",
+				ItemName,
+				"x" .. tostring(PickupAmount)
+			)
+
+		else
+
+			warn(
+				"ไม่สามารถเก็บได้:",
+				ItemName,
+				"เหตุผล:",
+				Reason
+			)
+
+		end
+
+	end
+
+end)
+
+--------------------------------------------------
+-- REQUEST EXISTING DROPS
+--------------------------------------------------
+
+SharedDropRemote:FireServer("Sync")
+
+
+local function getDropModel(Part)
+
+	if not Part then
+		return nil
+	end
+
+	local Current = Part
+
+	while Current and Current ~= workspace do
+
+		-- ไม่เก็บ Placement
+		if Current:GetAttribute("PlacementOwner") ~= nil then
+			return nil
+		end
+
+		-- รองรับ BasePart และ Model
+		local IsDrop = typeof(
+			Current:GetAttribute("SharedDropId")
+		) == "string"
+
+		if IsDrop then
+			return Current
+		end
+
+		-- รองรับ Attribute ที่อยู่ใน Model ชั้นบน
+		if Current:IsA("Model") then
+
+			for _, Object in ipairs(Current:GetDescendants()) do
+
+				if Object:GetAttribute("IsDropment") == true then
+					return Current
+				end
+
+			end
+		end
+
+		Current = Current.Parent
+	end
+
+	return nil
+end
+
+local function getDropDistance(Model)
+
+	if not Model or not rootPart then
+		return math.huge
+	end
+
+	--------------------------------------------------
+	-- SHARED DROP
+	--------------------------------------------------
+
+	local SharedPosition = Model:GetAttribute("SharedDropPosition")
+
+	if typeof(SharedPosition) == "Vector3" then
+
+		local Offset = rootPart.Position - SharedPosition
+
+		return Vector3.new(
+			Offset.X,
+			0,
+			Offset.Z
+		).Magnitude
+	end
+
+	--------------------------------------------------
+	-- LEGACY DROP
+	--------------------------------------------------
+
+	if Model:IsA("BasePart") then
+		return (rootPart.Position - Model.Position).Magnitude
+	end
+
+	local ClosestDistance = math.huge
+
+	for _, Object in ipairs(Model:GetDescendants()) do
+
+		if Object:IsA("BasePart") then
+
+			local Distance = (
+				rootPart.Position - Object.Position
+			).Magnitude
+
+			ClosestDistance = math.min(
+				ClosestDistance,
+				Distance
+			)
+		end
+	end
+
+	return ClosestDistance
+end
+
+local function requestPickup()
+
+	if not TargetDrop or not TargetDrop.Parent then
+		return
+	end
+
+	local DropModel = TargetDrop
+
+	local SharedDropId = DropModel:GetAttribute("SharedDropId")
+
+	-- ต้องมี ID ที่ Server สร้างให้เท่านั้น
+	if typeof(SharedDropId) ~= "string" then
+
+		TargetDrop = nil
+		setDropHighlight(nil)
+
+		return
+	end
+
+	-- ตรวจสอบว่าเป็น Drop ที่ Client ลงทะเบียนไว้จริง
+	if LocalSharedDrops[SharedDropId] ~= DropModel then
+		return
+	end
+
+	-- ป้องกันการส่งคำขอซ้ำ
+	if PendingSharedPickups[SharedDropId] then
+		return
+	end
+
+	PendingSharedPickups[SharedDropId] = true
+
+	-- ส่งเฉพาะ ID ให้ Server
+	SharedDropRemote:FireServer(
+		"Pickup",
+		SharedDropId
+	)
+
+	print(
+		"[PICKUP] Shared:",
+		DropModel.Name,
+		SharedDropId
+	)
+
+	TargetDrop = nil
+	setDropHighlight(nil)
+
+end
+
+-- ตรวจจับทุกเฟรม
+
+
+
+-- ตำแหน่งที่เล็ง: มือถือใช้ทิศกล้อง, คอมใช้เมาส์
+local function getAimPosition()
+
+	if isTouchDevice then
+		local Viewport = camera.ViewportSize
+
+		local Ray = camera:ViewportPointToRay(
+			Viewport.X / 2,
+			Viewport.Y / 2
+		)
+
+		return Ray.Direction.Unit
+	end
+
+	local direction = mouse.Hit.Position - camera.CFrame.Position
+
+	if direction.Magnitude > 0 then
+		return direction.Unit
+	end
+
+	return camera.CFrame.LookVector
+end
+
+local function getAimHit()
+	local CurrentCamera = workspace.CurrentCamera
+	if not CurrentCamera then return nil, nil end
+
+	local Ray
+
+	if isTouchDevice then
+		local Viewport = CurrentCamera.ViewportSize
+
+		Ray = CurrentCamera:ViewportPointToRay(
+			Viewport.X / 2,
+			Viewport.Y / 2
+		)
+	else
+		Ray = CurrentCamera:ScreenPointToRay(
+			mouse.X,
+			mouse.Y
+		)
+	end
+
+	local Params = RaycastParams.new()
+	Params.FilterType = Enum.RaycastFilterType.Exclude
+	Params.FilterDescendantsInstances = {character}
+
+	local Result = workspace:Raycast(
+		Ray.Origin,
+		Ray.Direction * 100,
+		Params
+	)
+
+	if Result then
+		return Result.Position, Result.Instance
+	end
+
+	return nil, nil
+end
+
+local function loadToolAnimations()
+	stopToolAnimations()
+
+	if not animator then return end
+
+	for _, Folder in ipairs(AnimationFolder:GetChildren()) do
+		if not Folder:IsA("Folder") then
+			continue
+		end
+
+		ToolAnima[Folder.Name] = {}
+
+		for _, Animation in ipairs(Folder:GetChildren()) do
+			if not Animation:IsA("Animation") then
+				continue
+			end
+
+			local Track = animator:LoadAnimation(Animation)
+			Track.Priority = Enum.AnimationPriority.Action
+
+			if Animation.Name == "Hold" then
+				Track.Priority = Enum.AnimationPriority.Action
+				Track.Looped = true
+			else
+				Track.Priority = Enum.AnimationPriority.Action2
+			end
+
+			ToolAnima[Folder.Name][Animation.Name] = Track
+
+		end
+	end
+end
+
+local function getAimY()
+	local cam = workspace.CurrentCamera
+	if not cam then return 0 end
+
+	if isTouchDevice then
+		return math.asin(math.clamp(-cam.CFrame.LookVector.Y, -1, 1))
+	end
+
+	local direction = mouse.Hit.Position - cam.CFrame.Position
+
+	if direction.Magnitude <= 0 then
+		return 0
+	end
+
+	return math.asin(math.clamp(-direction.Unit.Y, -1, 1))
+end
+
+--------------------------------------------------------------------------------
+-- 6. SPRINT HELPER FUNCTIONS
+--------------------------------------------------------------------------------
+local function RunningNumber(toime)
+	if TweenNumbr then
+		TweenNumbr:Cancel()
+	end
+
+	TweenNumbr = TweenService:Create(RunTweenNumber, TweenInfo.new(toime), {
+		Value = RunNumber
+	})
+
+	TweenNumbr:Play()
+end
+
+local function RunningTween(target, time)
+	if not humanoid then return end
+
+	if currentSpeedTween then
+		currentSpeedTween:Cancel()
+	end
+
+	currentSpeedTween = TweenService:Create(humanoid, TweenInfo.new(time), {
+		WalkSpeed = target
+	})
+
+	currentSpeedTween:Play()
+end
+
+local function Handler(Boolean)
+	local RunAttr = player:GetAttribute("Run")
+
+	if RunAttr == true
+		and RunBool
+		and Boolean
+		and not isCrawling
+		and not combatActive then
+
+		script:SetAttribute("RunningAnimation", true)
+		RunBool = false
+		Running = true
+
+		CombatRemote:FireServer("Run", false)
+
+		RunningTween(RUNNING_SPEED, 3)
+		RunningNumber(3)
+
+	elseif not Boolean and not RunBool then
+		script:SetAttribute("RunningAnimation", false)
+		Running = false
+
+		CombatRemote:FireServer("Run", true)
+
+		if RAnimation and RAnimation.IsPlaying then
+			RAnimation:Stop()
+		end
+
+		RunBool = true
+
+		if not isCrawling then
+			RunningTween(NORMAL_SPEED, 1.5)
+		end
+	end
+end
+
+local function StopRunning()
+	if not Running then return end
+
+	Handler(false)
+end
+
+local lastMoveDirection = Vector3.zero
+
+local function checkJoystickMovement()
+	if not humanoid or humanoid.Health <= 0 then
+		return
+	end
+
+	local moving = humanoid.MoveDirection.Magnitude > 0.05
+
+	if not moving and Running then
+		StopRunning()
+	end
+end
+
+--------------------------------------------------------------------------------
+-- 7. CHARACTER SETUP & CLEANUP
+--------------------------------------------------------------------------------
+local function stopAllAnimations()
+	if trIdle then trIdle:Stop() end
+	if newTrCIdle then newTrCIdle:Stop() end
+	if newTrCMove then newTrCMove:Stop() end
+	if RAnimation then RAnimation:Stop() end
+end
+
+-- ==============================================
+-- TOOL HOLD ANIMATION
+-- ==============================================
+
+local function playToolHold(Tool)
+	if not Tool:IsA("Tool") then return end
+	if Tool.Parent ~= character then return end
+
+	local ToolType = Tool:GetAttribute("Tool")
+	if not ToolType then return end
+
+	local Animations = ToolAnima[ToolType]
+	if not Animations then return end
+
+	local HoldTrack = Animations.Hold
+	if not HoldTrack then return end
+
+	if Animations.Hit1 and Animations.Hit1.IsPlaying then return end
+	if Animations.Hit2 and Animations.Hit2.IsPlaying then return end
+
+	if not HoldTrack.IsPlaying then
+		HoldTrack:Play(0.2)
+	end
+end
+
+local function stopToolHold(Tool)
+	if not Tool:IsA("Tool") then return end
+
+	local ToolType = Tool:GetAttribute("Tool")
+	if not ToolType then return end
+
+	local Animations = ToolAnima[ToolType]
+	if not Animations then return end
+
+	local HoldTrack = Animations.Hold
+
+	if HoldTrack and HoldTrack.IsPlaying then
+		HoldTrack:Stop(0.2)
+	end
+end
+
+-- รองรับ Tool ที่มีอยู่แล้ว
+
+local function resetAim()
+	if not character then return end
+
+	local torso = character:FindFirstChild("Torso")
+	if not torso then return end
+
+	for _, name in ipairs({"Right Shoulder", "Left Shoulder", "Neck"}) do
+		local joint = torso:FindFirstChild(name)
+
+		if joint and originalC0[name] then
+			joint.C0 = originalC0[name]
+		end
+	end
+end
+
+local function aimFollowMouse()
+	if not character or not humanoid or humanoid.Health <= 0 then return end
+
+	local torso = character:FindFirstChild("Torso")
+	if not torso then return end
+
+	local rightShoulder = torso:FindFirstChild("Right Shoulder")
+	local leftShoulder = torso:FindFirstChild("Left Shoulder")
+	local neck = torso:FindFirstChild("Neck")
+
+	if not rightShoulder or not leftShoulder or not neck then return end
+
+	if not originalC0["Right Shoulder"] then
+		originalC0["Right Shoulder"] = rightShoulder.C0
+		originalC0["Left Shoulder"] = leftShoulder.C0
+		originalC0["Neck"] = neck.C0
+	end
+
+	local aimY = getAimY()
+
+	rightShoulder.C0 = rightShoulder.C0:Lerp(
+		CFrame.new(1, 0.65, 0) * CFrame.Angles(-aimY, 1.55, 0),
+		0.1
+	)
+
+	leftShoulder.C0 = leftShoulder.C0:Lerp(
+		CFrame.new(-1, 0.65, 0) * CFrame.Angles(-aimY, -1.55, 0),
+		0.1
+	)
+
+	neck.C0 = neck.C0:Lerp(
+		CFrame.new(0, 1, 0) * CFrame.Angles(-aimY + 1.55, 3.15, 0),
+		0.2
+	)
+end
+
+
+local function setAim(toggle)
+	if toggle then
+		if aimConnection then return end
+
+		aimConnection = RunService.RenderStepped:Connect(function()
+			if not character or not humanoid then return end
+
+			-- หันหัวและแขนตามเมาส์
+			aimFollowMouse()
+		end)
+	else
+		if aimConnection then
+			aimConnection:Disconnect()
+			aimConnection = nil
+		end
+
+		resetAim()
+	end
+end
+
+local function onCharacterAdded(newCharacter)
+	character = newCharacter
+	humanoid = character:WaitForChild("Humanoid")
+	animator = humanoid:WaitForChild("Animator")
+	rootPart = character:WaitForChild("HumanoidRootPart") 
+
+	-- Load Tool Animations
+	loadToolAnimations()
+
+	-- Load Combat Animations
+	trEquip = animator:LoadAnimation(PunchFolder.Equip)
+	trIdle = animator:LoadAnimation(PunchFolder.Idel)
+	trSwing1 = animator:LoadAnimation(PunchFolder.Swing1)
+	trSwing2 = animator:LoadAnimation(PunchFolder.Swing2)
+	trSwing3 = animator:LoadAnimation(PunchFolder.Swing3)
+
+	trIdle.Looped = true
+
+	-- Load Sprint Animation
+	local RunAnimation = Instance.new("Animation")
+	RunAnimation.AnimationId = "rbxassetid://" .. RUN_ANIMATION_ID
+	RAnimation = animator:LoadAnimation(RunAnimation)
+
+	-- Custom Crouch Animations
+	--newTrCIdle = MyAnimation.new(character, crouchIdleData)
+	--newTrCMove = MyAnimation.new(character, crouchWalkData)
+
+	newTrCIdle = humanoid:LoadAnimation(AnimateFolder.CrouchIdel)
+	newTrCMove = humanoid:LoadAnimation(AnimateFolder.CrouchMove)
+
+	-- Reset states
+	isCrawling = false
+	isMoving = false
+	Running = false
+	RunBool = true
+	combatActive = false
+	originalC0 = {}
+
+	humanoid.WalkSpeed = NORMAL_SPEED
+	humanoid.JumpPower = StandardJumpPower
+	humanoid:SetStateEnabled(Enum.HumanoidStateType.Jumping, true)
+
+	script:SetAttribute("RunningAnimation", false)
+
+	-- Handle Death Cleanup
+	humanoid.Died:Connect(function()
+		StopRunning()
+
+		if aimConnection then
+			aimConnection:Disconnect()
+			aimConnection = nil
+		end
+
+		if crawlConnection then
+			crawlConnection:Disconnect()
+			crawlConnection = nil
+		end
+
+		RunService:UnbindFromRenderStep("ShiftLock")
+		UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+	end)
+
+
+
+	character.ChildAdded:Connect(function(Child)
+		if not Child:IsA("Tool") then return end
+
+		task.defer(function()
+			if Child.Parent ~= character then return end
+
+			updateCombatByTool()
+
+			if combatActive then
+				syncCombatToolState()
+			else
+				playToolHold(Child)
+			end
+		end)
+	end)
+
+
+
+	character.ChildRemoved:Connect(function(Child)
+		if not Child:IsA("Tool") then return end
+
+		stopToolHold(Child)
+
+		task.defer(function()
+			updateCombatByTool()
+
+			if not combatActive then return end
+
+			syncCombatToolState()
+
+			local CurrentTool = getEquippedTool()
+
+			if CurrentTool
+				and CurrentTool:GetAttribute("Tool") ~= "Item" then
+
+				playToolHold(CurrentTool)
+			end
+		end)
+	end)
+
+
+	for _, Child in ipairs(character:GetChildren()) do
+		if Child:IsA("Tool") then
+			playToolHold(Child)
+		end
+	end
+end
+
+
+
+if player.Character then
+	onCharacterAdded(player.Character)
+end
+
+player.CharacterAdded:Connect(onCharacterAdded)
+
+local function shiftlock(toggle)
+	if not character or not humanoid or not rootPart then return end
+	print("Shift Locking")
+
+	local Head = character:FindFirstChild("Head")
+	if not Head then return end
+
+	local attachment = Head:FindFirstChild("Camera")
+		or Instance.new("Attachment")
+
+	attachment.Name = "Camera"
+	attachment.Position = Vector3.new(1.1, 0.5, 0.6)
+	attachment.Parent = Head
+
+	local function lock()
+		if not rootPart or not attachment or not Head then return end
+
+		local lookVector = camera.CFrame.LookVector
+		local flatDirection = Vector3.new(lookVector.X, 0, lookVector.Z)
+
+		if flatDirection.Magnitude > 0.001 then
+			local rootPos = rootPart.Position
+			local targetCFrame = CFrame.lookAt(
+				rootPos,
+				rootPos + flatDirection.Unit
+			)
+
+			rootPart.CFrame = targetCFrame
+		end
+
+		local offset = attachment.WorldPosition - Head.Position
+		camera.CFrame = camera.CFrame + offset
+	end
+
+	if currentTween then
+		currentTween:Cancel()
+	end
+
+	if toggle then
+		print("Shiftlock = True")
+		RunService:UnbindFromRenderStep("ShiftLock")
+
+		RunService:BindToRenderStep(
+			"ShiftLock",
+			Enum.RenderPriority.Camera.Value + 1,
+			lock
+		)
+
+		UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter
+
+		player.CameraMaxZoomDistance = 6
+		player.CameraMinZoomDistance = 0.5
+		setAim(true)
+	else
+		print("Shiftlock = False")
+		RunService:UnbindFromRenderStep("ShiftLock")
+
+		UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+
+		player.CameraMaxZoomDistance = 15
+		player.CameraMinZoomDistance = 0.5
+		setAim(false)
+	end
+
+	humanoid.AutoRotate = not toggle
+end
+
+local function updateCrouchAnimation()
+	if not isCrawling or not humanoid or humanoid.Health <= 0 then
+		return
+	end
+
+	local moving = humanoid.MoveDirection.Magnitude > 0.05
+
+	-- สถานะเหมือนเดิม ไม่ต้องเปลี่ยน Animation
+	if isMoving == moving then
+		return
+	end
+
+	isMoving = moving
+
+	if isMoving then
+		if newTrCIdle then
+			newTrCIdle:Stop(0.2)
+		end
+
+		if newTrCMove and not newTrCMove.IsPlaying then
+			newTrCMove:Play(0.2)
+		end
+	else
+		if newTrCMove then
+			newTrCMove:Stop(0.2)
+		end
+
+		if newTrCIdle and not newTrCIdle.IsPlaying then
+			newTrCIdle:Play(0.2)
+		end
+	end
+end
+
+local function updateJump()
+	if not humanoid then return end
+
+	local canJump = not combatActive and not isCrawling
+
+	humanoid.JumpPower = canJump and StandardJumpPower or 0
+	humanoid:SetStateEnabled(Enum.HumanoidStateType.Jumping, canJump)
+end
+
+local desiredCrawl = false      -- สถานะที่ผู้เล่นต้องการล่าสุด
+local crawlToken = 0            -- กัน delay เก่าซ้อนกับของใหม่
+
+local function applyCrawl(enable)
+	if isCrawling == enable then return end
+	if not humanoid or humanoid.Health <= 0 then return end
+
+	if enable then
+		StopRunning()
+	end
+
+	isCrawling = enable
+	updateJump()
+
+	if isCrawling then
+		RunningTween(CRAWL_SPEED, 1.5)
+		isMoving = false
+
+		if newTrCMove then newTrCMove:Stop(0.25) end
+		if newTrCIdle then newTrCIdle:Play(0.25) end
+
+		if not crawlConnection then
+			crawlConnection = RunService.Heartbeat:Connect(updateCrouchAnimation)
+		end
+	else
+		if crawlConnection then
+			crawlConnection:Disconnect()
+			crawlConnection = nil
+		end
+
+		RunningTween(NORMAL_SPEED, 1.5)
+
+		if newTrCIdle then newTrCIdle:Stop(0.25) end
+		if newTrCMove then newTrCMove:Stop(0.25) end
+
+		isMoving = false
+	end
+
+	CombatRemote:FireServer("Crouch", enable)
+end
+
+local function toggleCrawl(enable)
+	if typeof(enable) ~= "boolean" then return end
+
+	-- จำสิ่งที่ผู้เล่นต้องการไว้เสมอ แม้ตอนนี้ติดคูลดาวน์
+	desiredCrawl = enable
+
+	if not humanoid or humanoid.Health <= 0 then return end
+
+	-- ติดคูลดาวน์อยู่ → ไม่ทำอะไรตอนนี้ รอให้คูลดาวน์จบแล้วค่อยปรับ
+	if CrawlCoolBol then return end
+	if isCrawling == desiredCrawl then return end
+
+	CrawlCoolBol = true
+	crawlToken += 1
+	local myToken = crawlToken
+
+	applyCrawl(desiredCrawl)
+
+	task.delay(CrawlCooldown, function()
+		if myToken ~= crawlToken then return end -- มี toggle ใหม่กว่าแล้ว
+		CrawlCoolBol = false
+
+		-- ถ้าระหว่างคูลดาวน์ผู้เล่นเปลี่ยนใจ → ปรับให้ตรงกับที่ต้องการล่าสุด
+		if humanoid and humanoid.Health > 0 and isCrawling ~= desiredCrawl then
+			toggleCrawl(desiredCrawl)
+		end
+	end)
+end
+
+
+local CombatRequestCooldown = false
+local COMBAT_REQUEST_COOLDOWN = 0.3
+
+local function doToggleCombat()
+	if CombatRequestCooldown then return end
+
+	if not character or not humanoid or humanoid.Health <= 0 then
+		return
+	end
+
+	local HeldTool = getEquippedTool()
+	local CurrentCombat = player:GetAttribute("Combat")
+
+	-- ถือ Tool อยู่ ห้ามออก Combat
+	if HeldTool
+		and HeldTool:GetAttribute("Tool") ~= nil
+		and CurrentCombat == true then
+		return
+	end
+
+	CombatRequestCooldown = true
+
+	CombatRemote:FireServer("Pressing Q")
+
+	task.delay(COMBAT_REQUEST_COOLDOWN, function()
+		CombatRequestCooldown = false
+	end)
+end
+
+
+
+local PlacementItems = ReplicatedStorage:WaitForChild("PlacementItems")
+local LocalPlacedItems = {} -- [PlacementId] = Model ที่ Client สร้างเอง
+
+local placementMode = false
+local placementConnection = nil
+local LocalPreview = nil
+local PreviewItemName = nil
+
+local PreviewType = nil
+local FixedPreviewCFrame = nil
+
+local PlacementRotation = 0
+local CanPlaceItem = false
+
+local CurrentPlacementCFrame = nil
+local PlacementRequestCooldown = false
+
+--------------------------------------------------
+-- SERVER PLACEMENT VALIDATION
+--------------------------------------------------
+
+local LocalPlacementValid = false
+
+local ServerPlacementValid = false
+local ServerApprovedCFrame = nil
+local ServerApprovedSequence = nil
+local ServerApprovedTime = 0
+
+local PlacementCheckSequence = 0
+local LatestPlacementCheckSequence = 0
+
+local PendingPlacementCheckSequence = nil
+local PendingPlacementCheckCFrame = nil
+local PendingPlacementCheckTime = 0
+
+local ServerCheckedCFrame = nil
+local ServerCheckedTime = 0
+
+local SERVER_APPROVAL_TIMEOUT = 1
+local SERVER_CHECK_RETRY = 0.25
+
+--------------------------------------
+
+local CheckTimer = 0
+
+local CHECK_INTERVAL = 0.1
+local ROTATE_ANGLE = 90
+local PLACE_DISTANCE = 12
+
+local VALID_COLOR = Color3.fromRGB(70, 255, 100)
+local INVALID_COLOR = Color3.fromRGB(255, 65, 65)
+
+local PlacementHighlight = nil
+
+local IsRotating = false
+local ROTATE_SPEED = 60 -- ความเร็วในการหมุน (องศาต่อวินาที)
+
+local PlacementFolder = ReplicatedStorage:WaitForChild("PlacementItems")
+
+-- หา Model ที่เมาส์กำลังชี้
+local function getObjectTarget()
+	local Target
+	local CurrentCamera = workspace.CurrentCamera
+
+	if not CurrentCamera then return nil end
+
+	if isTouchDevice then
+		local Viewport = CurrentCamera.ViewportSize
+
+		local Ray = CurrentCamera:ViewportPointToRay(
+			Viewport.X / 2,
+			Viewport.Y / 2
+		)
+
+		local Params = RaycastParams.new()
+		Params.FilterType = Enum.RaycastFilterType.Exclude
+		Params.FilterDescendantsInstances = {
+			character,
+			LocalPreview
+		}
+
+		local Result = workspace:Raycast(
+			Ray.Origin,
+			Ray.Direction * 100,
+			Params
+		)
+
+		if Result then
+			Target = Result.Instance
+		end
+	else
+		Target = mouse.Target
+	end
+
+	if not Target then return nil end
+
+	local Current = Target
+
+	while Current and Current ~= workspace do
+		if Current:IsA("Model") then
+			local Template = PlacementFolder:FindFirstChild(Current.Name)
+
+			if Template and Template:GetAttribute("Type") == "Crafting" then
+				return Current
+				
+			elseif Template and Template:GetAttribute("Type") == "CampFire_Grill" then
+				return Current
+			end
+		end
+
+		Current = Current.Parent
+	end
+
+	return nil
+end
+
+local Ui2Remote = game.ReplicatedStorage.Remote["Ui2 Crafting"].UiEvent
+local CRAFT_DISTANCE = 10
+
+local BoolCraft = true
+
+local function getObjectType(Model)
+	local Type = Model:GetAttribute("Type")
+	if Type then return Type end
+
+	local Template = PlacementFolder:FindFirstChild(Model.Name)
+	return Template and Template:GetAttribute("Type")
+end
+
+local function doObject(toggle)
+
+	local Target = getObjectTarget()
+
+	--------------------------------------------------
+	-- GRILL (ไม่ยุ่งกับ BoolCraft)
+	--------------------------------------------------
+	if Target and getObjectType(Target) == "CampFire_Grill" then
+
+		if not rootPart then return false end
+
+		local Distance = (
+			rootPart.Position - Target:GetPivot().Position
+		).Magnitude
+
+		if Distance > CRAFT_DISTANCE then
+			return false
+		end
+
+		local Handle = getEquippedTool()
+		if not Handle then return false end
+
+		if Handle:GetAttribute("Tool") == "Food"
+			and Handle:GetAttribute("Type") == "Meat" then
+
+			local PlacementId = Target:GetAttribute("PlacementId")
+
+			if typeof(PlacementId) == "string" then
+				ObjectRemote:FireServer("Grill", PlacementId)
+			end
+			
+		elseif Handle:GetAttribute("Tool") == "Drinks"
+			and Handle:GetAttribute("Type") == "Water" then
+
+			local PlacementId = Target:GetAttribute("PlacementId")
+
+			if typeof(PlacementId) == "string" then
+				ObjectRemote:FireServer("Grill", PlacementId)
+			end
+		end
+
+		return false -- ไม่สลับ BoolCraft
+	end
+
+	--------------------------------------------------
+	-- CRAFTING (Logic เดิม)
+	--------------------------------------------------
+
+	-- ถ้าเปิด Craft อยู่แล้ว ให้ปิดได้ทันที
+	if BoolCraft == true then
+		Ui2Remote:FireServer("Close Crafting")
+		return true
+	end
+
+	if not Target or not rootPart then
+		return false
+	end
+
+	if getObjectType(Target) == "Crafting" then
+		local Distance = (
+			rootPart.Position - Target:GetPivot().Position
+		).Magnitude
+
+		if Distance > CRAFT_DISTANCE then
+			return false
+		end
+
+		Ui2Remote:FireServer("Open Crafting")
+	end
+
+	return true
+end
+
+local function getPlacementTarget()
+	local CurrentCamera = workspace.CurrentCamera
+	if not CurrentCamera then return nil end
+
+	local Target
+
+	if isTouchDevice then
+		local Viewport = CurrentCamera.ViewportSize
+
+		local Ray = CurrentCamera:ViewportPointToRay(
+			Viewport.X / 2,
+			Viewport.Y / 2
+		)
+
+		local Params = RaycastParams.new()
+		Params.FilterType = Enum.RaycastFilterType.Exclude
+		Params.FilterDescendantsInstances = {
+			character,
+			LocalPreview
+		}
+
+		local Result = workspace:Raycast(
+			Ray.Origin,
+			Ray.Direction * 100,
+			Params
+		)
+
+		if Result then
+			Target = Result.Instance
+		end
+	else
+		Target = mouse.Target
+	end
+
+	if not Target then return nil end
+
+	local Current = Target
+
+	while Current and Current ~= workspace do
+		if Current:IsA("Model")
+			and Current:GetAttribute("PlacementOwner") ~= nil then
+
+			return Current
+		end
+
+		Current = Current.Parent
+	end
+
+	return nil
+end
+
+local CraftingHighlight = Instance.new("Highlight")
+CraftingHighlight.Name = "CraftingHighlight"
+CraftingHighlight.FillColor = Color3.fromRGB(255, 200, 50)
+CraftingHighlight.OutlineColor = Color3.fromRGB(255, 255, 255)
+CraftingHighlight.FillTransparency = 1
+CraftingHighlight.OutlineTransparency = 0
+CraftingHighlight.DepthMode = Enum.HighlightDepthMode.Occluded
+CraftingHighlight.Enabled = false
+CraftingHighlight.Parent = workspace
+
+local CurrentCraftingTarget = nil
+
+local PlacementTargetHighlight = Instance.new("Highlight")
+PlacementTargetHighlight.Name = "PlacementTargetHighlight"
+PlacementTargetHighlight.FillColor = Color3.fromRGB(255, 200, 50)
+PlacementTargetHighlight.OutlineColor = Color3.fromRGB(255, 255, 255)
+PlacementTargetHighlight.FillTransparency = 1
+PlacementTargetHighlight.OutlineTransparency = 0
+PlacementTargetHighlight.DepthMode = Enum.HighlightDepthMode.Occluded
+PlacementTargetHighlight.Enabled = false
+PlacementTargetHighlight.Parent = workspace
+
+local CurrentPlacementTarget = nil
+
+local CurrentSnapTarget = nil
+
+RunService.RenderStepped:Connect(function()
+
+	local Target = getObjectTarget()
+
+	if not Target or not rootPart then
+		CurrentCraftingTarget = nil
+		CraftingHighlight.Adornee = nil
+		CraftingHighlight.Enabled = false
+		return
+	end
+
+	local Distance = (
+		rootPart.Position - Target:GetPivot().Position
+	).Magnitude
+
+	if Distance <= CRAFT_DISTANCE then
+
+		CurrentCraftingTarget = Target
+		CraftingHighlight.Adornee = Target
+		CraftingHighlight.Enabled = true
+
+	else
+		CurrentCraftingTarget = nil
+		CraftingHighlight.Adornee = nil
+		CraftingHighlight.Enabled = false
+	end
+end)
+
+--------------------------------------------------
+-- NPC INTERACTION DETECTION (SHOP / SELLER)
+--------------------------------------------------
+
+local NpcHighlight = Instance.new("Highlight")
+NpcHighlight.Name = "NpcInteractionHighlight"
+NpcHighlight.FillColor = Color3.fromRGB(255, 200, 50)
+NpcHighlight.OutlineColor = Color3.fromRGB(255, 255, 255)
+NpcHighlight.FillTransparency = 1
+NpcHighlight.OutlineTransparency = 0
+NpcHighlight.DepthMode = Enum.HighlightDepthMode.Occluded
+NpcHighlight.Enabled = false
+NpcHighlight.Parent = workspace
+
+local CurrentNpcTarget = nil
+local CurrentNpcType = nil
+
+local UiRemote = ReplicatedStorage
+	:WaitForChild("Remote")
+	:WaitForChild("Ui")
+	:WaitForChild("UiEvent")
+
+--------------------------------------------------
+-- GET NPC TARGET
+--------------------------------------------------
+
+local function getNpcTarget()
+
+	local _, Hit = getAimHit()
+
+	if not Hit then
+		return nil, nil
+	end
+
+	local Current = Hit
+
+	while Current and Current ~= workspace do
+
+		if Current:IsA("Model") then
+
+			local HasNpcTag = CollectionService:HasTag(
+				Current,
+				"Npc"
+			)
+
+			local NpcType = Current:GetAttribute("Type")
+
+			if HasNpcTag
+				and (NpcType == "Shop" or NpcType == "Seller") then
+
+				return Current, NpcType
+			end
+		end
+
+		Current = Current.Parent
+	end
+
+	return nil, nil
+end
+
+--------------------------------------------------
+-- OPEN NPC UI
+--------------------------------------------------
+
+local function openNpcUI(Target, NpcType)
+
+	if not Target or not Target.Parent then
+		return
+	end
+
+	if not rootPart then
+		return
+	end
+
+	-- ตรวจระยะ NPC
+	local Distance = (
+		rootPart.Position - Target:GetPivot().Position
+	).Magnitude
+
+	if Distance > 12 then
+		return
+	end
+
+	--------------------------------------------------
+	-- SHOP
+	--------------------------------------------------
+
+	if NpcType == "Shop" then
+
+		UiRemote:FireServer(
+			"OpenShop",
+			Target
+		)
+
+		print("[NPC] Open Shop:", Target.Name)
+
+		--------------------------------------------------
+		-- SELLER
+		--------------------------------------------------
+
+
+		--------------------------------------------------
+		-- SELLER
+		--------------------------------------------------
+
+	elseif NpcType == "Seller" then
+
+		local PlayerGui = player:WaitForChild("PlayerGui")
+
+		local SellerScreen = PlayerGui:FindFirstChild("Seller")
+
+		-- สร้าง UI เมื่อยังไม่มี
+		if not SellerScreen then
+
+			local UIFolder = ReplicatedStorage:WaitForChild("UI")
+			local Template = UIFolder:WaitForChild("Seller")
+
+			if not Template:IsA("ScreenGui") then
+				warn("[NPC] UI.Seller ต้องเป็น ScreenGui")
+				return
+			end
+
+			SellerScreen = Template:Clone()
+			SellerScreen.Name = "Seller"
+			SellerScreen.ResetOnSpawn = false
+			SellerScreen.Enabled = false
+
+			SellerScreen.Parent = PlayerGui
+		end
+
+		-- เก็บ NPC ที่กำลังเปิดร้าน
+		local TargetValue = SellerScreen:FindFirstChild("SellerTarget")
+
+		if not TargetValue then
+			TargetValue = Instance.new("ObjectValue")
+			TargetValue.Name = "SellerTarget"
+			TargetValue.Parent = SellerScreen
+		end
+
+		TargetValue.Value = Target
+
+		-- MainClient เป็นคนเปิด UI
+		SellerScreen.Enabled = true
+
+		print("[NPC] Open Seller:", Target.Name)
+	end
+end
+
+--------------------------------------------------
+-- UPDATE NPC HIGHLIGHT
+--------------------------------------------------
+
+RunService.RenderStepped:Connect(function()
+
+	local Target, NpcType = getNpcTarget()
+
+	if Target ~= CurrentNpcTarget then
+
+		CurrentNpcTarget = Target
+		CurrentNpcType = NpcType
+
+		NpcHighlight.Adornee = Target
+		NpcHighlight.Enabled = Target ~= nil
+
+	end
+
+end)
+
+
+--------------------------------------------------
+-- GET NPC SHOP TARGET
+--------------------------------------------------
+
+local function getShopTarget()
+
+	local _, Hit = getAimHit()
+
+	if not Hit then
+		return nil
+	end
+
+	local Current = Hit
+
+	while Current and Current ~= workspace do
+
+		if Current:IsA("Model") then
+
+			local HasNpcTag = CollectionService:HasTag(
+				Current,
+				"Npc"
+			)
+
+			local IsShop = Current:GetAttribute("Type") == "Shop"
+
+			if HasNpcTag and IsShop then
+				return Current
+			end
+
+		end
+
+		Current = Current.Parent
+	end
+
+	return nil
+end
+
+--------------------------------------------------
+-- NPC SHOP INTERACT
+--------------------------------------------------
+
+local ShopRemote = ReplicatedStorage
+	:WaitForChild("Remote")
+	:WaitForChild("Ui")
+	:WaitForChild("UiEvent")
+
+local function openShop()
+
+	local Target = getShopTarget()
+
+	if not Target then
+		return false
+	end
+
+	print("[NPC SHOP] Interact:", Target.Name)
+
+	ShopRemote:FireServer(
+		"OpenShop",
+		Target
+	)
+
+	return true
+end
+
+--==================================================
+-- GET PLACEMENT CFRAME
+--==================================================
+
+local function getPlacementCFrame(Model, Position, Normal)
+	local BoxCFrame, BoxSize = Model:GetBoundingBox()
+	local Pivot = Model:GetPivot()
+
+	local PivotOffset = Pivot:ToObjectSpace(BoxCFrame)
+
+	-- ใช้ Normal ของ Terrain เพื่อให้ Preview เอียงตามพื้น
+	local UpVector = Normal and Normal.Unit or Vector3.new(0, 1, 0)
+
+	local Forward = Vector3.new(0, 0, -1)
+	Forward = Forward - UpVector * Forward:Dot(UpVector)
+
+	if Forward.Magnitude <= 0.001 then
+		Forward = Vector3.new(1, 0, 0)
+	else
+		Forward = Forward.Unit
+	end
+
+	local Right = Forward:Cross(UpVector).Unit
+	local Back = -Forward
+
+	-- วางจุดกึ่งกลาง Model โดยยกขึ้นตาม Normal ครึ่งหนึ่งของความสูง
+	local TargetBox = CFrame.fromMatrix(
+		Position + UpVector * (BoxSize.Y / 2),
+		Right,
+		UpVector,
+		Back
+	)
+
+	return TargetBox * PivotOffset:Inverse()
+end
+
+--==================================================
+-- GET PLACE ATTACHMENT CFRAME
+--==================================================
+
+local function getPlaceAttachmentCFrame(Model, TargetCFrame)
+
+	local PlaceAttachment = Model:FindFirstChild("Place", true)
+
+	if not PlaceAttachment or not PlaceAttachment:IsA("Attachment") then
+		return nil
+	end
+
+	local Pivot = Model:GetPivot()
+
+	-- ตำแหน่ง Attachment เทียบกับ Pivot ของ Model
+	local AttachmentOffset = Pivot:ToObjectSpace(
+		PlaceAttachment.WorldCFrame
+	)
+
+	return TargetCFrame * AttachmentOffset
+end
+
+local SNAP_DISTANCE = 10
+local OCCUPIED_RADIUS = 0.75
+local SNAP_PAIRS = {
+	Left = "Right",
+	Right = "Left",
+
+	Back = "Front",
+	Front = "Back"
+}
+
+local SNAP_NAMES = {"Left", "Right", "Front", "Back"}
+
+local SNAP_RING = {"Front", "Right", "Back", "Left"}
+
+local function getRingIndex(Name)
+	for i, v in ipairs(SNAP_RING) do
+		if v == Name then
+			return i
+		end
+	end
+end
+
+local function getBaseAttachments(Model)
+	if not Model then return nil, nil end
+
+	local Base = Model:FindFirstChild("Base")
+	if not Base or not Base:IsA("BasePart") then
+		return nil, nil
+	end
+
+	local Attachments = {}
+
+	for _, Name in ipairs(SNAP_NAMES) do
+		local Attachment = Base:FindFirstChild(Name)
+		if Attachment and Attachment:IsA("Attachment") then
+			Attachments[Name] = Attachment
+		end
+	end
+
+	return Base, Attachments
+end
+
+local function getPlacementModel(Part)
+	local Current = Part
+
+	while Current and Current ~= workspace do
+		if Current:IsA("Model") then
+			local Base, Att = getBaseAttachments(Current)
+
+			if Base and Att.Left and Att.Right and Att.Front and Att.Back then
+				return Current
+			end
+		end
+
+		Current = Current.Parent
+	end
+
+	return nil
+end
+
+-- เช็กว่า Attachment นี้มีโมเดลอื่นต่ออยู่แล้วหรือยัง
+local function isAttachmentOccupied(TargetModel, TargetAttachment, Preview)
+	local Params = OverlapParams.new()
+	Params.FilterType = Enum.RaycastFilterType.Exclude
+	Params.FilterDescendantsInstances = {character, Preview, TargetModel}
+
+	local Pos = TargetAttachment.WorldPosition
+	local Parts = workspace:GetPartBoundsInRadius(Pos, 1.5, Params)
+
+	for _, Part in ipairs(Parts) do
+		local Other = getPlacementModel(Part)
+
+		if Other then
+			local _, OtherAtt = getBaseAttachments(Other)
+
+			for _, Att in pairs(OtherAtt) do
+				if (Att.WorldPosition - Pos).Magnitude < OCCUPIED_RADIUS then
+					return true
+				end
+			end
+		end
+	end
+
+	return false
+end
+
+local NAME_DIR = {
+	Front = Vector3.new(0, 0, -1),
+	Back  = Vector3.new(0, 0, 1),
+	Right = Vector3.new(1, 0, 0),
+	Left  = Vector3.new(-1, 0, 0),
+}
+
+-- ทิศ "ออกจากกลางตัว Base" ในพิกัด local ของ Base (แนวระนาบเท่านั้น)
+local function getOutDir(Attachment, Name)
+	local P = Attachment.Position
+	local D = Vector3.new(P.X, 0, P.Z)
+
+	if D.Magnitude < 0.01 then
+		D = NAME_DIR[Name]
+	end
+
+	return D.Unit
+end
+
+local function getSnapCFrame(Preview, SnapPoint, HitInstance)
+	if not Preview or not SnapPoint then
+		return nil
+	end
+
+	local PreviewBase, PreviewAttachments = getBaseAttachments(Preview)
+
+	if not PreviewBase then
+		return nil
+	end
+
+	local BaseToPivot = PreviewBase.CFrame:ToObjectSpace(
+		Preview:GetPivot()
+	)
+
+	local Checked = {}
+	local Targets = {}
+
+	local function addTarget(Model)
+		if not Model or Model == Preview or Checked[Model] then
+			return
+		end
+
+		Checked[Model] = true
+		table.insert(Targets, Model)
+	end
+
+	-- Model ที่ Raycast โดน
+	if HitInstance then
+		addTarget(getPlacementModel(HitInstance))
+	end
+
+	-- ค้นหา Placement รอบจุดเล็ง
+	local Params = OverlapParams.new()
+	Params.FilterType = Enum.RaycastFilterType.Exclude
+	Params.FilterDescendantsInstances = {
+		character,
+		Preview
+	}
+
+	for _, Part in ipairs(
+		workspace:GetPartBoundsInRadius(SnapPoint, SNAP_DISTANCE, Params)
+		) do
+		addTarget(getPlacementModel(Part))
+	end
+
+	local BestDistance = SNAP_DISTANCE
+	local BestCFrame = nil
+	local BestModel = nil
+
+	for _, TargetModel in ipairs(Targets) do
+		local TargetBase, TargetAttachments =
+			getBaseAttachments(TargetModel)
+
+		if not TargetBase then
+			continue
+		end
+
+		for _, TargetName in ipairs(SNAP_NAMES) do
+			local TargetAttachment = TargetAttachments[TargetName]
+
+			if not TargetAttachment then
+				continue
+			end
+
+			local Distance = (
+				TargetAttachment.WorldPosition - SnapPoint
+			).Magnitude
+
+			if Distance >= BestDistance then
+				continue
+			end
+
+			if isAttachmentOccupied(
+				TargetModel,
+				TargetAttachment,
+				Preview
+				) then
+				continue
+			end
+
+			local PreviewName = SNAP_PAIRS[TargetName]
+			local PreviewAttachment = PreviewAttachments[PreviewName]
+
+			if not PreviewAttachment then
+				continue
+			end
+
+			local TargetOut = TargetBase.CFrame:VectorToWorldSpace(
+				getOutDir(TargetAttachment, TargetName)
+			)
+			TargetOut = Vector3.new(TargetOut.X, 0, TargetOut.Z).Unit
+
+			local PreviewOutLocal = getOutDir(PreviewAttachment, PreviewName)
+
+			local FaceRot =
+				CFrame.lookAt(Vector3.zero, -TargetOut)
+				* CFrame.lookAt(Vector3.zero, PreviewOutLocal):Inverse()
+
+			local DesiredBaseCFrame =
+				CFrame.new(TargetAttachment.WorldPosition)
+				* FaceRot
+				* CFrame.new(-PreviewAttachment.Position)
+
+			BestDistance = Distance
+			BestCFrame = DesiredBaseCFrame * BaseToPivot
+			BestModel = TargetModel
+		end
+	end
+
+	return BestCFrame, BestModel
+end
+
+
+
+--==================================================
+-- PREVIEW COLOR
+--==================================================
+
+local function updatePreviewColor(IsValid)
+	CanPlaceItem = IsValid
+
+	if PlacementHighlight then
+		PlacementHighlight.FillColor =
+			IsValid and VALID_COLOR or INVALID_COLOR
+
+		PlacementHighlight.OutlineColor =
+			IsValid and VALID_COLOR or INVALID_COLOR
+	end
+end
+
+--------------------------------------------------
+-- COMPARE PLACEMENT CFRAME
+--------------------------------------------------
+
+local function samePlacementCFrame(A, B)
+
+	if typeof(A) ~= "CFrame"
+		or typeof(B) ~= "CFrame" then
+		return false
+	end
+
+	if (A.Position - B.Position).Magnitude > 0.12 then
+		return false
+	end
+
+	if A.RightVector:Dot(B.RightVector) < 0.999 then
+		return false
+	end
+
+	if A.UpVector:Dot(B.UpVector) < 0.999 then
+		return false
+	end
+
+	if A.LookVector:Dot(B.LookVector) < 0.999 then
+		return false
+	end
+
+	return true
+end
+
+--------------------------------------------------
+-- SERVER APPROVED
+--------------------------------------------------
+
+local function isServerPlacementApproved(TargetCFrame)
+
+	if not ServerPlacementValid then
+		return false
+	end
+
+	if not ServerApprovedCFrame then
+		return false
+	end
+
+	if os.clock() - ServerApprovedTime > SERVER_APPROVAL_TIMEOUT then
+		return false
+	end
+
+	return samePlacementCFrame(
+		ServerApprovedCFrame,
+		TargetCFrame
+	)
+end
+
+--------------------------------------------------
+-- REQUEST SERVER CHECK
+--------------------------------------------------
+
+local function getServerSnapTarget(SnapTarget)
+	if not SnapTarget then
+		return nil
+	end
+
+	if typeof(SnapTarget) == "Instance"
+		and SnapTarget:GetAttribute("ClientPlacementVisual") == true then
+
+		return SnapTarget:GetAttribute("PlacementId")
+	end
+
+	return SnapTarget
+end
+
+local function requestServerPlacementCheck(TargetCFrame, SnapTarget)
+
+	if typeof(TargetCFrame) ~= "CFrame" then
+		return
+	end
+
+	-- ตำแหน่งนี้ Server อนุมัติแล้ว
+	if isServerPlacementApproved(TargetCFrame) then
+		return
+	end
+
+	-- กำลังรอ Server ตรวจตำแหน่งเดียวกัน
+	if PendingPlacementCheckSequence
+		and PendingPlacementCheckCFrame
+		and samePlacementCFrame(
+			PendingPlacementCheckCFrame,
+			TargetCFrame
+		)
+			and os.clock() - PendingPlacementCheckTime < 0.8 then
+
+		return
+	end
+
+	-- ป้องกันส่งตำแหน่งเดิมซ้ำเร็วเกินไป
+	if ServerCheckedCFrame
+		and samePlacementCFrame(ServerCheckedCFrame, TargetCFrame)
+		and os.clock() - ServerCheckedTime < SERVER_CHECK_RETRY then
+
+		return
+	end
+
+	PlacementCheckSequence += 1
+
+	local Sequence = PlacementCheckSequence
+
+	LatestPlacementCheckSequence = Sequence
+
+	PendingPlacementCheckSequence = Sequence
+	PendingPlacementCheckCFrame = TargetCFrame
+	PendingPlacementCheckTime = os.clock()
+
+	ServerPlacementValid = false
+	ServerApprovedCFrame = nil
+	ServerApprovedSequence = nil
+
+	--------------------------------------------------
+	-- SEND SERVER
+	--------------------------------------------------
+
+	CombatRemote:FireServer(
+		"NeedItemPlacement",
+		TargetCFrame,
+		getServerSnapTarget(SnapTarget),
+		Sequence
+	)
+end
+
+
+--==================================================
+-- CHECK PART COLLISION
+--==================================================
+
+local function checkPartCollision()
+	if not LocalPreview then
+		return true
+	end
+
+	local BoxCFrame, BoxSize = LocalPreview:GetBoundingBox()
+
+	-- ลดขนาดกล่องเล็กน้อย เพื่อไม่ให้พื้นด้านล่าง
+	-- ถูกนับว่าเป็นสิ่งกีดขวาง
+	local CheckSize = Vector3.new(
+		math.max(BoxSize.X - 0.1, 0.1),
+		math.max(BoxSize.Y - 0.2, 0.1),
+		math.max(BoxSize.Z - 0.1, 0.1)
+	)
+
+	local CheckCFrame = BoxCFrame * CFrame.new(0, 0.1, 0)
+
+	local Params = OverlapParams.new()
+	Params.FilterType = Enum.RaycastFilterType.Exclude
+
+	local IgnoreList = {
+		character,
+		LocalPreview
+	}
+
+	if CurrentSnapTarget then
+		table.insert(IgnoreList, CurrentSnapTarget)
+	end
+
+	Params.FilterDescendantsInstances = IgnoreList
+
+	local Parts = workspace:GetPartBoundsInBox(
+		CheckCFrame,
+		CheckSize,
+		Params
+	)
+
+	for _, Part in ipairs(Parts) do
+		-- ถ้ามี Part อื่นอยู่ในพื้นที่ที่จะวาง
+		if Part:IsA("BasePart") then
+			return true
+		end
+	end
+
+	return false
+end
+
+--==================================================
+-- CHECK TERRAIN COLLISION
+--==================================================
+
+local function checkTerrainCollision()
+	if not LocalPreview then
+		return true
+	end
+
+	local BoxCFrame, BoxSize = LocalPreview:GetBoundingBox()
+
+	local HalfSize = BoxSize / 2
+
+	-- ตรวจสอบพื้นที่ภายในตัว Model
+	-- เว้นด้านล่างเล็กน้อยเพื่อไม่ให้พื้นถูกนับเป็นสิ่งกีดขวาง
+	local TERRAIN_BOTTOM_MARGIN = 4
+
+	local MinPosition = BoxCFrame.Position - HalfSize
+		+ Vector3.new(0, TERRAIN_BOTTOM_MARGIN, 0)
+
+	local MaxPosition = BoxCFrame.Position + HalfSize
+
+	if MaxPosition.Y <= MinPosition.Y then
+		return false
+	end
+
+	local Region = Region3.new(
+		MinPosition,
+		MaxPosition
+	):ExpandToGrid(4)
+
+	local Success, Materials, Occupancy = pcall(function()
+		return workspace.Terrain:ReadVoxels(Region, 4)
+	end)
+
+	if not Success then
+		warn("Terrain collision check failed")
+		return true
+	end
+
+	local RegionMin = Region.CFrame.Position - Region.Size / 2
+
+	for X = 1, #Occupancy do
+		for Y = 1, #Occupancy[X] do
+			for Z = 1, #Occupancy[X][Y] do
+
+				if Occupancy[X][Y][Z] > 0 then
+					local VoxelCenter = RegionMin + Vector3.new(
+						(X - 0.5) * 4,
+						(Y - 0.5) * 4,
+						(Z - 0.5) * 4
+					)
+
+					-- ตรวจสอบว่า voxel อยู่ภายในกล่อง Model หรือไม่
+					local LocalPosition =
+						BoxCFrame:PointToObjectSpace(VoxelCenter)
+
+					if math.abs(LocalPosition.X) < HalfSize.X
+						and LocalPosition.Y > -HalfSize.Y + TERRAIN_BOTTOM_MARGIN
+						and LocalPosition.Y < HalfSize.Y
+						and math.abs(LocalPosition.Z) < HalfSize.Z then
+
+						return true
+					end
+				end
+			end
+		end
+	end
+
+	return false
+end
+
+--==================================================
+-- CHECK IF CAN PLACE
+--==================================================
+
+local function checkCanPlace()
+	if not LocalPreview then
+		return false
+	end
+
+	if checkPartCollision() then
+		return false
+	end
+
+	if checkTerrainCollision() then
+		return false
+	end
+
+	return true
+end
+
+--==================================================
+-- CREATE PREVIEW
+--==================================================
+
+local function removeLocalPreview()
+	if PlacementHighlight then
+		PlacementHighlight:Destroy()
+		PlacementHighlight = nil
+	end
+
+	if LocalPreview then
+		LocalPreview:Destroy()
+		LocalPreview = nil
+	end
+
+	CurrentPlacementCFrame = nil
+
+	PreviewItemName = nil
+	PreviewType = nil
+	FixedPreviewCFrame = nil
+
+	CanPlaceItem = false
+	PlacementRotation = 0
+	TerrierPreviewY = nil
+
+	PreviewVisible = false
+
+	LocalPlacementValid = false
+
+	ServerPlacementValid = false
+	ServerApprovedCFrame = nil
+	ServerApprovedSequence = nil
+
+	PendingPlacementCheckSequence = nil
+	PendingPlacementCheckCFrame = nil
+
+	ServerCheckedCFrame = nil
+end
+
+local function createLocalPreview(Tool)
+	removeLocalPreview()
+
+	local Template = PlacementItems:FindFirstChild(Tool.Name)
+
+	if not Template or not Template:IsA("Model") then
+		warn("ไม่พบ Preview Model:", Tool.Name)
+		return
+	end
+
+	LocalPreview = Template:Clone()
+	PreviewItemName = Tool.Name
+
+	local ItemData = getItemConfig(Tool.Name)
+	PreviewType = ItemData and ItemData.Type or nil
+
+	TerrierPreviewY = nil
+
+	FixedPreviewCFrame = nil
+
+	for _, Part in ipairs(LocalPreview:GetDescendants()) do
+		if Part:IsA("BasePart") then
+			Part.Anchored = true
+			Part.CanCollide = false
+			Part.CanTouch = false
+			Part.CanQuery = false
+		end
+	end
+
+	PlacementHighlight = Instance.new("Highlight")
+	PlacementHighlight.Name = "PlacementHighlight"
+	PlacementHighlight.Adornee = LocalPreview
+	PlacementHighlight.FillTransparency = 0.5
+	PlacementHighlight.OutlineTransparency = 0
+	PlacementHighlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+	PlacementHighlight.Parent = LocalPreview
+
+	updatePreviewColor(false)
+
+	LocalPreview.Parent = workspace
+end
+
+--==================================================
+-- CREATE APPROVED PLACEMENT ON CLIENT
+--==================================================
+
+local function createLocalPlacedItem(PlacementId, ItemName, TargetCFrame, OwnerUserId)
+	if typeof(PlacementId) ~= "string"
+		or typeof(ItemName) ~= "string"
+		or typeof(TargetCFrame) ~= "CFrame" then
+		return
+	end
+
+	if LocalPlacedItems[PlacementId] then
+		return
+	end
+
+	local Template = PlacementItems:FindFirstChild(ItemName)
+	if not Template or not Template:IsA("Model") then
+		warn("ไม่พบ Placement Template ฝั่ง Client:", ItemName)
+		return
+	end
+
+	local Item = Template:Clone()
+	Item.Name = ItemName
+	Item:SetAttribute("PlacementId", PlacementId)
+	Item:SetAttribute("PlacementOwner", OwnerUserId)
+	Item:SetAttribute("ClientPlacementVisual", true)
+
+	for _, Part in ipairs(Item:GetDescendants()) do
+		if Part:IsA("BasePart") then
+			Part.Anchored = true
+			Part.CanCollide = true
+			Part.CanTouch = true
+			Part.CanQuery = true
+		end
+	end
+
+	local Position = TargetCFrame.Position
+	local ChunkX = math.floor(Position.X / 128)
+	local ChunkZ = math.floor(Position.Z / 128)
+
+	Item:SetAttribute(
+		"PlacementChunkKey",
+		tostring(ChunkX) .. "_" .. tostring(ChunkZ)
+	)
+
+	Item:PivotTo(TargetCFrame)
+
+	-- เก็บ Visual ไว้ใน Folder ฝั่ง Client แยกจาก Proxy ของ Server
+	local ItemFolder = workspace:FindFirstChild("LocalPlacements")
+	if not ItemFolder then
+		ItemFolder = Instance.new("Folder")
+		ItemFolder.Name = "LocalPlacements"
+		ItemFolder.Parent = workspace
+	end
+
+	Item.Parent = ItemFolder
+	LocalPlacedItems[PlacementId] = Item
+	updatePlacementVisibility(Item)
+end
+
+--------------------------------------------------
+-- REMOVE PLACED ITEM
+--------------------------------------------------
+
+local function removeLocalPlacedItem(PlacementId)
+
+	if typeof(PlacementId) ~= "string" then
+		return
+	end
+
+	local Item = LocalPlacedItems[PlacementId]
+
+	if not Item then
+		return
+	end
+
+	-- ลบออกจากตารางก่อน
+	LocalPlacedItems[PlacementId] = nil
+
+	-- ลบโมเดลที่ผู้เล่นมองเห็น
+	if Item.Parent then
+		Item:Destroy()
+	end
+
+end
+
+--==================================================
+-- STOP PLACEMENT
+--==================================================
+
+local function stopPlacement()
+	placementMode = false
+	CanPlaceItem = false
+
+	if placementConnection then
+		placementConnection:Disconnect()
+		placementConnection = nil
+	end
+
+	removeLocalPreview()
+end
+
+--==================================================
+-- ROTATE ITEM
+--==================================================
+
+local function rotatePlacement()
+	if not placementMode or not LocalPreview then
+		return
+	end
+
+	PlacementRotation += ROTATE_ANGLE
+
+	if PlacementRotation >= 360 then
+		PlacementRotation = 0
+	end
+end
+
+local function getSnapPlacementModel(Target)
+
+	if not Target or not Target:IsA("Instance") then
+		return nil
+	end
+
+	local Current = Target
+
+	while Current and Current ~= workspace do
+
+		if Current:IsA("Model")
+			and Current:FindFirstChild("Base") then
+
+			return Current
+		end
+
+		Current = Current.Parent
+	end
+
+	return nil
+end
+
+--==================================================
+-- START PLACEMENT
+--==================================================
+
+local function startPlacement()
+	if placementMode then return end
+
+	local HeldTool = getEquippedTool()
+
+	if not HeldTool or HeldTool:GetAttribute("Tool") ~= "Item" then
+		return
+	end
+
+	placementMode = true
+	PlacementRotation = 0
+	CheckTimer = 0
+
+	createLocalPreview(HeldTool)
+
+	local Params = RaycastParams.new()
+	Params.FilterType = Enum.RaycastFilterType.Exclude
+	Params.IgnoreWater = true
+
+	placementConnection = RunService.RenderStepped:Connect(function(DeltaTime)
+		-- หมุน Preview เมื่อกดค้าง
+		if IsRotating then
+			PlacementRotation += ROTATE_SPEED * DeltaTime
+			PlacementRotation %= 360
+		end
+
+		if not placementMode or not combatActive then
+			stopPlacement()
+			return
+		end
+
+		local CurrentTool = getEquippedTool()
+
+		if not CurrentTool or CurrentTool:GetAttribute("Tool") ~= "Item" then
+			stopPlacement()
+			return
+		end
+
+		if PreviewItemName ~= CurrentTool.Name then
+			createLocalPreview(CurrentTool)
+		end
+
+		if not LocalPreview then return end
+
+		local Torso = character and character:FindFirstChild("Torso")
+		if not Torso then return end
+
+		-- ล้างตำแหน่งเก่าทุกเฟรม
+		CurrentPlacementCFrame = nil
+		CurrentSnapTarget = nil
+
+		Params.FilterDescendantsInstances = {
+			character,
+			LocalPreview
+		}
+
+		local AimDirection = getAimPosition()
+
+		if AimDirection.Magnitude <= 0 then
+			updatePreviewColor(false)
+			return
+		end
+
+		local Result = workspace:Raycast(
+			Torso.Position,
+			AimDirection.Unit * PLACE_DISTANCE,
+			Params
+		)
+
+		local TargetCFrame = nil
+
+		--==================================================
+		-- HYBRID AUTO SNAP (คำนวณก่อน แล้วค่อยตัดสินใจแสดง Preview)
+		--==================================================
+		local HitPlacementModel = Result and getPlacementModel(Result.Instance) or nil
+
+		-- ถ้า Ray ไม่โดนอะไร ใช้ปลายระยะเล็งเป็นจุด Snap
+		local SnapPoint = Result and Result.Position
+			or (Torso.Position + AimDirection.Unit * PLACE_DISTANCE)
+
+		local SnapCFrame, SnapModel = getSnapCFrame(
+			LocalPreview,
+			SnapPoint,
+			Result and Result.Instance
+		)
+
+		local IsSnapped = SnapCFrame ~= nil
+
+		-- ใช้ Model ที่ getSnapCFrame ตรวจพบ
+		CurrentSnapTarget = nil
+
+		if IsSnapped then
+			CurrentSnapTarget =
+				getSnapPlacementModel(SnapModel)
+				or getSnapPlacementModel(Result and Result.Instance)
+		end
+
+		if IsSnapped then
+			TargetCFrame = SnapCFrame
+		end
+
+		if PreviewType == "Terrier" then
+			local CanShowPreview = IsSnapped
+				or (Result and (Result.Instance == workspace.Terrain or HitPlacementModel ~= nil))
+
+			if not CanShowPreview then
+				if PreviewVisible then
+					LocalPreview.Parent = nil
+					PreviewVisible = false
+				end
+
+				CurrentSnapTarget = nil
+				updatePreviewColor(false)
+				return
+			end
+		end
+
+		if not PreviewVisible then
+			LocalPreview.Parent = workspace
+			PreviewVisible = true
+		end
+
+
+		--==================================================
+		-- NO SNAP : TERRAIN PLACEMENT
+		--==================================================
+
+		if not IsSnapped then
+
+			--==================================================
+			-- TYPE: FIXED
+			--==================================================
+
+			if PreviewType == "Terrier"
+				and Result
+				and Result.Instance ~= workspace.Terrain then
+
+				updatePreviewColor(false)
+				return
+
+			elseif PreviewType == "Fixed" then
+
+				if not Result or Result.Normal.Y < 0.7 then
+					updatePreviewColor(false)
+					return
+				end
+
+				TargetCFrame = getPlacementCFrame(
+					LocalPreview,
+					Result.Position,
+					Vector3.new(0, 1, 0)
+				)
+
+				--==================================================
+				-- TYPE: TERRIER
+				--==================================================
+
+			elseif PreviewType == "Terrier" then
+
+				if not Result or Result.Normal.Y < 0.7 then
+					updatePreviewColor(false)
+					return
+				end
+
+				if TerrierPreviewY == nil then
+					TerrierPreviewY = Result.Position.Y
+				end
+
+				local TerrainPosition = Vector3.new(
+					Result.Position.X,
+					TerrierPreviewY,
+					Result.Position.Z
+				)
+
+				TargetCFrame = getPlacementCFrame(
+					LocalPreview,
+					TerrainPosition,
+					Result.Normal
+				)
+
+				--==================================================
+				-- OTHER TYPE
+				--==================================================
+
+			else
+
+				if not Result or Result.Normal.Y < 0.7 then
+					updatePreviewColor(false)
+					return
+				end
+
+				TargetCFrame = getPlacementCFrame(
+					LocalPreview,
+					Result.Position,
+					Vector3.new(0, 1, 0)
+				)
+			end
+		end
+
+
+		--==================================================
+		-- APPLY ROTATION (หมุนเพียงครั้งเดียว)
+		--==================================================
+
+		-- ตอน Snap ไม่หมุนซ้ำ เพราะ Attachment ต้องตรงกัน
+		if not IsSnapped then
+
+			TargetCFrame = TargetCFrame
+				* CFrame.Angles(
+					0,
+					math.rad(PlacementRotation),
+					0
+				)
+
+		end
+		-- บันทึก CFrame ที่ Client คำนวณจาก Terrain จริง
+		if TargetCFrame then
+			LocalPreview:PivotTo(TargetCFrame)
+			CurrentPlacementCFrame = TargetCFrame
+		else
+			CurrentPlacementCFrame = nil
+			updatePreviewColor(false)
+		end
+
+		--==================================================
+		-- UPDATE PREVIEW
+		--==================================================
+
+		if not TargetCFrame then
+			updatePreviewColor(false)
+			return
+		end
+
+		LocalPreview:PivotTo(TargetCFrame)
+
+		if LocalPreview.Parent ~= workspace then
+			LocalPreview.Parent = workspace
+		end
+
+		if PlacementHighlight then
+			PlacementHighlight.Adornee = LocalPreview
+			PlacementHighlight.Enabled = true
+		end
+
+		-- ตรวจ Collision ทุก 0.1 วินาที
+		--------------------------------------------------
+		-- LOCAL + SERVER VALIDATION
+		--------------------------------------------------
+
+		CheckTimer += DeltaTime
+
+		if CheckTimer >= CHECK_INTERVAL then
+
+			CheckTimer = 0
+
+			-- ตรวจ Collision จากเครื่อง Client
+			-- รวมถึง Terrain ที่ Client สร้าง
+			local IsLocalValid = checkCanPlace()
+
+			LocalPlacementValid = IsLocalValid
+
+			if IsLocalValid and CurrentPlacementCFrame then
+
+				-- ส่งตำแหน่งให้ Server ตรวจสอบ
+				requestServerPlacementCheck(
+					CurrentPlacementCFrame,
+					CurrentSnapTarget
+				)
+
+			else
+
+				-- ตำแหน่งนี้วางไม่ได้
+				ServerPlacementValid = false
+				ServerApprovedCFrame = nil
+				ServerApprovedSequence = nil
+
+				PendingPlacementCheckSequence = nil
+				PendingPlacementCheckCFrame = nil
+
+				-- ทำให้ผลตอบกลับเก่าไม่สามารถนำมาใช้ได้
+				PlacementCheckSequence += 1
+				LatestPlacementCheckSequence = PlacementCheckSequence
+
+			end
+
+			-- เขียวต่อเมื่อ Client และ Server ผ่านทั้งคู่
+			updatePreviewColor(
+				IsLocalValid
+					and isServerPlacementApproved(CurrentPlacementCFrame)
+			)
+		end
+
+		--==================================================
+		-- ALIGN PLACE ATTACHMENT WITH TERRAIN
+		--==================================================
+
+		if not IsSnapped and Result then
+
+			local PlaceCFrame = getPlaceAttachmentCFrame(
+				LocalPreview,
+				TargetCFrame
+			)
+
+			if PlaceCFrame then
+
+				local OffsetY = Result.Position.Y - PlaceCFrame.Position.Y
+
+				TargetCFrame = CFrame.new(
+					0,
+					OffsetY,
+					0
+				) * TargetCFrame
+
+			end
+		end
+
+	end)
+end
+--==================================================
+-- SYNC COMBAT TOOL STATE
+--==================================================
+
+syncCombatToolState = function()
+	if not combatActive then return end
+
+	local HeldTool = getEquippedTool()
+	local ToolState = checkCombatTool()
+
+	if ToolState == "NeedItemPlacement" then
+
+		-- เปลี่ยนมาเป็น Item
+		stopCombatAnimations()
+		stopToolAnimations()
+
+		setAim(true)
+		startPlacement()
+
+	elseif ToolState == "CanAttack" then
+
+		-- เปลี่ยนมาเป็น Tool เช่น PickAxe
+		stopPlacement()
+		stopCombatAnimations()
+		stopToolAnimations()
+
+		if HeldTool then
+			playToolHold(HeldTool)
+		end
+
+		setAim(true)
+
+	elseif ToolState == "NoTool" then
+
+		-- ไม่ได้ถือ Tool
+		stopPlacement()
+		stopToolAnimations()
+		stopCombatAnimations()
+
+		if trIdle and not trIdle.IsPlaying then
+			trIdle:Play(0.2)
+		end
+
+		setAim(true)
+	end
+end
+
+local function startPunchHitbox(PunchSide)
+	if not combatActive then return end
+
+	CombatRemote:FireServer(
+		"PunchStart",
+		getAimPosition(),
+		PunchSide
+	)
+end
+
+local function doPunch()
+
+	--------------------------------------------------
+	-- CHECK FOOD / DRINK
+	--------------------------------------------------
+	
+	local HeldTool = getEquippedTool()
+
+	if HeldTool then
+
+		local Hunger = HeldTool:GetAttribute("Hunger")
+		local Thirst = HeldTool:GetAttribute("Thirst")
+
+		local HasHunger = typeof(Hunger) == "number"
+			and Hunger > 0
+			and Hunger < math.huge
+
+		local HasThirst = typeof(Thirst) == "number"
+			and Thirst > 0
+			and Thirst < math.huge
+
+		if HasHunger or HasThirst then
+
+			ConsumeItemRemote:FireServer()
+
+			return
+		end
+	end
+
+	--------------------------------------------------
+	-- NORMAL COMBAT
+	--------------------------------------------------
+
+	if not combatActive then return end
+	if player:GetAttribute("Crouch") then return end
+
+	local currentTime = os.clock()
+
+	if currentTime - pCooldownGlobal < PUNCH_COOLDOWN then
+		return
+	end
+
+	-- โค้ด doPunch() เดิมต่อจากตรงนี้
+	-- ==============================================
+	-- TOOL ATTACK
+	-- ==============================================
+
+	if HeldTool then
+		local ToolType = HeldTool:GetAttribute("Tool")
+
+		if ToolType == "Item" then
+
+			if not placementMode
+				or not LocalPreview
+				or not CurrentPlacementCFrame
+				or PlacementRequestCooldown then
+
+				return
+			end
+
+			--------------------------------------------------
+			-- CLIENT CHECK
+			--------------------------------------------------
+
+			local IsLocalValid = checkCanPlace()
+
+			LocalPlacementValid = IsLocalValid
+
+			if not IsLocalValid then
+				updatePreviewColor(false)
+				return
+			end
+
+			--------------------------------------------------
+			-- SERVER APPROVAL CHECK
+			--------------------------------------------------
+
+			if not isServerPlacementApproved(CurrentPlacementCFrame) then
+
+				-- ยังไม่ได้รับอนุญาตจาก Server
+				requestServerPlacementCheck(
+					CurrentPlacementCFrame,
+					CurrentSnapTarget
+				)
+
+				updatePreviewColor(false)
+				return
+			end
+
+			--------------------------------------------------
+			-- PLACE REQUEST
+			--------------------------------------------------
+
+			PlacementRequestCooldown = true
+
+			CombatRemote:FireServer(
+				"Place Item CFrame",
+				CurrentPlacementCFrame,
+				getServerSnapTarget(CurrentSnapTarget),
+				ServerApprovedSequence
+			)
+
+			task.delay(0.35, function()
+				PlacementRequestCooldown = false
+			end)
+
+			return
+		end
+
+		if ToolType == "PickAxe" then
+
+			local Animations = ToolAnima[ToolType]
+			if not Animations then return end
+
+			local AnimationName = punchCount == 1 and "Hit1" or "Hit2"
+			local Track = Animations[AnimationName]
+
+			if not Track then return end
+
+			pCooldownGlobal = currentTime
+
+			stopToolAttackAnimations(Animations)
+			stopCombatAnimations()
+
+			startPunchHitbox()
+			Track:Play(0.1)
+
+			punchCount = punchCount == 1 and 2 or 1
+
+		elseif ToolType == "Axe" then
+
+			local Animations = ToolAnima[ToolType]
+			if not Animations then return end
+
+			local AnimationName = punchCount == 1 and "Hit1" or "Hit2"
+			local Track = Animations[AnimationName]
+
+			if not Track then return end
+
+			pCooldownGlobal = currentTime
+
+			stopToolAttackAnimations(Animations)
+			stopCombatAnimations()
+
+			startPunchHitbox()
+			Track:Play(0.1)
+
+			punchCount = punchCount == 1 and 2 or 1
+
+		elseif ToolType == "Spear" then
+
+			local Animations = ToolAnima[ToolType]
+			if not Animations then return end
+
+			local AnimationName = punchCount == 1 and "Hit1" or "Hit2"
+			local Track = Animations[AnimationName]
+
+			if not Track then return end
+
+			pCooldownGlobal = currentTime
+
+			stopToolAttackAnimations(Animations)
+			stopCombatAnimations()
+
+			startPunchHitbox()
+			Track:Play(0.1)
+
+			punchCount = punchCount == 1 and 2 or 1
+		end
+
+		return
+	end
+
+	-- ==============================================
+	-- NORMAL PUNCH
+	-- ==============================================
+
+	pCooldownGlobal = currentTime
+
+	if punchCount == 1 then
+		if trSwing1 then
+			startPunchHitbox("Right")
+			trSwing1:Play()
+		end
+
+		punchCount = 2
+	else
+		if trSwing2 then
+			startPunchHitbox("Left")
+			trSwing2:Play()
+		end
+
+		punchCount = 1
+	end
+end
+
+local function doToggleCrawl()
+	toggleCrawl(not isCrawling)
+end
+
+local function doToggleSprint()
+	if Running then
+		Handler(false)
+	else
+		Handler(true)
+	end
+end
+
+--==================================================
+-- MOBILE SPRINT / ROTATE ACTION
+--==================================================
+
+local function doMobileSprintAction()
+	if combatActive and checkCombatTool() == "NeedItemPlacement" then
+		rotatePlacement()
+	else
+		doToggleSprint()
+	end
+end
+
+local function startMobileSprint()
+	if combatActive and checkCombatTool() == "NeedItemPlacement" then
+		IsRotating = true
+	else
+		Handler(true)
+	end
+end
+
+local function stopMobileSprint()
+	IsRotating = false
+	Handler(false)
+end
+
+--------------------------------------------------
+-- PUBG STYLE MOBILE SPRINT
+--------------------------------------------------
+
+local function UpdateMobileSprint()
+
+	local ShouldSprint =
+		MobileJoystickSprint
+		or MobileSprintButtonHeld
+
+	if ShouldSprint == MobileSprintActive then
+		return
+	end
+
+	MobileSprintActive = ShouldSprint
+
+	if ShouldSprint then
+		startMobileSprint()
+	else
+		stopMobileSprint()
+	end
+end
+
+--------------------------------------------------------------------------------
+-- 12. KEYBOARD & MOUSE INPUTS
+--------------------------------------------------------------------------------
+
+
+
+
+--------------------------------------------------
+-- 12. KEYBOARD & MOUSE INPUTS
+--------------------------------------------------
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+
+	-- MOUSE
+	if input.UserInputType == Enum.UserInputType.MouseButton1 then
+
+		if gameProcessed then return end
+
+		if TargetDrop and TargetDrop.Parent then
+			requestPickup()
+		else
+			doPunch()
+		end
+
+		return
+	end
+
+	-- ไม่รับปุ่มขณะพิมพ์ข้อความ
+	if UserInputService:GetFocusedTextBox() then
+		return
+	end
+
+	local Key = input.KeyCode
+
+	--------------------------------------------------
+	-- Q : COMBAT
+	--------------------------------------------------
+
+	if Key == Enum.KeyCode.Q then
+
+		doToggleCombat()
+		return
+
+			--------------------------------------------------
+			-- E : PICKUP / INTERACTION
+			--------------------------------------------------
+
+	elseif Key == PICKUP_KEY then
+
+		--------------------------------------------------
+		-- PICKUP
+		--------------------------------------------------
+
+		if TargetDrop
+			and TargetDrop.Parent
+			and typeof(TargetDrop:GetAttribute("SharedDropId")) == "string" then
+
+			requestPickup()
+			return
+		end
+
+		--------------------------------------------------
+		-- SHOP / SELLER
+		--------------------------------------------------
+
+		local Target, NpcType = getNpcTarget()
+
+		if Target then
+			openNpcUI(Target, NpcType)
+			return
+		end
+
+		--------------------------------------------------
+		-- CRAFTING
+		--------------------------------------------------
+
+		if doObject(BoolCraft) then
+			BoolCraft = not BoolCraft
+		end
+
+		return
+
+			--------------------------------------------------
+			-- SHIFT : SPRINT
+			--------------------------------------------------
+
+	elseif Key == Enum.KeyCode.LeftShift
+		or Key == Enum.KeyCode.RightShift then
+
+		if UserInputService:IsKeyDown(Enum.KeyCode.W) then
+			Handler(true)
+		end
+
+	elseif Key == Enum.KeyCode.W then
+
+		if UserInputService:IsKeyDown(Enum.KeyCode.LeftShift)
+			or UserInputService:IsKeyDown(Enum.KeyCode.RightShift) then
+
+			Handler(true)
+		end
+
+		--------------------------------------------------
+		-- OTHER INPUTS
+		--------------------------------------------------
+
+	elseif Key == Enum.KeyCode.Backspace then
+
+		requestDropTool()
+
+	elseif Key == Enum.KeyCode.V then
+
+		doToggleCrawl()
+
+	elseif Key == Enum.KeyCode.R then
+
+		if placementMode then
+			IsRotating = true
+		end
+
+	end
+
+end)
+
+
+UserInputService.InputEnded:Connect(function(input)
+
+	if input.KeyCode == Enum.KeyCode.LeftShift
+		or input.KeyCode == Enum.KeyCode.RightShift
+		or input.KeyCode == Enum.KeyCode.W then
+
+		Handler(false)
+
+	elseif input.KeyCode == Enum.KeyCode.R then
+
+		IsRotating = false
+
+	end
+
+end)
+
+
+UserInputService.InputEnded:Connect(function(Output, GameProcess)
+	if Output.KeyCode == Enum.KeyCode.LeftShift or Output.KeyCode == Enum.KeyCode.W then
+		Handler(false)
+
+	elseif Output.KeyCode == Enum.KeyCode.R then
+		IsRotating = false
+	end
+end)
+
+--------------------------------------------------------------------------------
+-- 13. MOBILE CONTROLS & RESPONSIVE UI
+--------------------------------------------------------------------------------
+
+local function setupMobileControls()
+
+	if not UserInputService.TouchEnabled then
+		return
+	end
+
+	local playerGui = player:WaitForChild("PlayerGui")
+
+	local old = playerGui:FindFirstChild("MobileControls")
+	if old then
+		old:Destroy()
+	end
+
+	if UserInputService.TouchEnabled then
+		GuiService.TouchControlsEnabled = false
+	end
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "MobileControls"
+	gui.ResetOnSpawn = false
+	gui.IgnoreGuiInset = true
+	gui.DisplayOrder = 20
+	gui.Parent = playerGui
+
+	local COLOR_OFF = Color3.fromRGB(40, 40, 40)
+	local COLOR_ON = Color3.fromRGB(0, 170, 255)
+
+	----------------------------------------------------------------------------
+	-- MOBILE UI: BUTTON CREATION HELPER
+	----------------------------------------------------------------------------
+	local function makeButton(name, text)
+		local btn = Instance.new("TextButton")
+		btn.Name = name
+		btn.Text = text
+		btn.AnchorPoint = Vector2.new(1, 1)
+		btn.Size = UDim2.fromOffset(60, 60)
+		btn.BackgroundColor3 = COLOR_OFF
+		btn.BackgroundTransparency = 0.25
+		btn.TextColor3 = Color3.new(1, 1, 1)
+		btn.TextScaled = true
+		btn.Font = Enum.Font.GothamBold
+		btn.AutoButtonColor = true
+		btn.Parent = gui
+
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(1, 0)
+		corner.Parent = btn
+
+		local padding = Instance.new("UIPadding")
+		padding.PaddingTop = UDim.new(0, 5)
+		padding.PaddingBottom = UDim.new(0, 5)
+		padding.PaddingLeft = UDim.new(0, 5)
+		padding.PaddingRight = UDim.new(0, 5)
+		padding.Parent = btn
+
+		return btn
+	end
+
+	local punchBtn = makeButton("PunchButton", "ATTACK")
+	local combatBtn = makeButton("CombatButton", "COMBAT")
+	local sprintBtn = makeButton("SprintButton", "SPRINT")
+	local crouchBtn = makeButton("CrouchButton", "CROUCH")
+	local jumpBtn = makeButton("JumpButton", "JUMP")
+
+	----------------------------------------------------------------------------
+	-- MOBILE UI: CUSTOM JOYSTICK CREATION
+	----------------------------------------------------------------------------
+	local joystickBase = Instance.new("Frame")
+	joystickBase.Name = "JoystickBase"
+	joystickBase.AnchorPoint = Vector2.new(0.5, 0.5)
+	joystickBase.Size = UDim2.fromOffset(140, 140)
+	joystickBase.BackgroundColor3 = COLOR_OFF
+	joystickBase.BackgroundTransparency = 0.35
+	joystickBase.Active = true
+	joystickBase.Parent = gui
+
+	local baseCorner = Instance.new("UICorner")
+	baseCorner.CornerRadius = UDim.new(1, 0)
+	baseCorner.Parent = joystickBase
+
+	local baseStroke = Instance.new("UIStroke")
+	baseStroke.Thickness = 2
+	baseStroke.Transparency = 0.5
+	baseStroke.Parent = joystickBase
+
+	local joystickKnob = Instance.new("Frame")
+	joystickKnob.Name = "Knob"
+	joystickKnob.AnchorPoint = Vector2.new(0.5, 0.5)
+	joystickKnob.Position = UDim2.fromScale(0.5, 0.5)
+	joystickKnob.Size = UDim2.fromOffset(58, 58)
+	joystickKnob.BackgroundColor3 = Color3.fromRGB(210, 210, 210)
+	joystickKnob.BackgroundTransparency = 0.15
+	joystickKnob.Parent = joystickBase
+
+	local knobCorner = Instance.new("UICorner")
+	knobCorner.CornerRadius = UDim.new(1, 0)
+	knobCorner.Parent = joystickKnob
+
+	RunService.Heartbeat:Connect(checkJoystickMovement)
+
+	----------------------------------------------------------------------------
+	-- MOBILE UI: RESPONSIVE LAYOUT CONFIG (PHONE / TABLET)
+	----------------------------------------------------------------------------
+	local MobileConfig = {
+		Phone = {
+			Punch = {Right = 20, Bottom = 40, Size = 100},
+			Combat = {Right = 20, Bottom = 155, Size = 58},
+			Crouch = {Right = 150, Bottom = 40, Size = 58},
+			Sprint = {Right = 650, Bottom = 160, Size = 58},
+			Jump = {Right = 20, Bottom = 40, Size = 100},
+			Pickup = {Right = 150, Bottom = 155, Size = 65},
+
+			JoystickSize = 100,
+			JoystickKnobSize = 58,
+			JoystickLeft = 80,
+			JoystickBottom = 80,
+
+			ReferenceSize = 390,
+			MinScale = 0.75,
+			MaxScale = 1.2,
+		},
+
+		Tablet = {
+			Punch = {Right = 30, Bottom = 100, Size = 165},
+			Combat = {Right = 30, Bottom = 280, Size = 120},
+			Crouch = {Right = 190, Bottom = 50, Size = 120},
+			Sprint = {Right = 850, Bottom = 250, Size = 120},
+			Jump = {Right = 30, Bottom = 100, Size = 160},
+			Pickup = {Right = 210, Bottom = 280, Size = 110},
+
+			JoystickSize = 170,
+			JoystickKnobSize = 70,
+			JoystickLeft = 130,
+			JoystickBottom = 150,
+
+			ReferenceSize = 768,
+			MinScale = 0.8,
+			MaxScale = 1.15,
+		},
+	}
+
+	local function refreshMobileButtons()
+		local viewport = ResponUi.getViewportSize()
+
+		if viewport.X <= 0 or viewport.Y <= 0 then
+			return
+		end
+
+		local shortest = math.min(viewport.X, viewport.Y)
+		local config
+
+		if UserInputService.TouchEnabled and shortest >= 600 then
+			config = MobileConfig.Tablet
+		else
+			config = MobileConfig.Phone
+		end
+
+		local scale = math.clamp(
+			shortest / config.ReferenceSize,
+			config.MinScale,
+			config.MaxScale
+		)
+
+		local function setButton(btn, settings)
+			btn.AnchorPoint = Vector2.new(1, 1)
+
+			btn.Position = UDim2.new(
+				1, -math.floor(settings.Right * scale),
+				1, -math.floor(settings.Bottom * scale)
+			)
+
+			btn.Size = UDim2.fromOffset(
+				math.floor(settings.Size * scale),
+				math.floor(settings.Size * scale)
+			)
+		end
+
+		-- ปุ่มฝั่งขวา
+		setButton(punchBtn, config.Punch)
+		setButton(combatBtn, config.Combat)
+		setButton(crouchBtn, config.Crouch)
+		setButton(jumpBtn, config.Jump)
+
+		-- Joystick
+		joystickBase.Size = UDim2.fromOffset(
+			math.floor(config.JoystickSize * scale),
+			math.floor(config.JoystickSize * scale)
+		)
+
+		joystickBase.Position = UDim2.fromOffset(
+			math.floor(config.JoystickLeft * scale),
+			viewport.Y - math.floor(config.JoystickBottom * scale)
+		)
+
+		-- Sprint อ้างอิงตำแหน่งแกน X ของ Joystick
+		sprintBtn.AnchorPoint = Vector2.new(0.5, 1)
+
+		sprintBtn.Position = UDim2.fromOffset(
+			joystickBase.AbsolutePosition.X + joystickBase.AbsoluteSize.X / 2,
+			viewport.Y - math.floor(config.Sprint.Bottom * scale)
+		)
+
+		sprintBtn.Size = UDim2.fromOffset(
+			math.floor(config.Sprint.Size * scale),
+			math.floor(config.Sprint.Size * scale)
+		)
+
+		joystickKnob.Size = UDim2.fromOffset(
+			math.floor(config.JoystickKnobSize * scale),
+			math.floor(config.JoystickKnobSize * scale)
+		)
+	end
+
+	local viewportConnection
+	local cameraConnection
+
+	local function connectViewport()
+		if viewportConnection then
+			viewportConnection:Disconnect()
+			viewportConnection = nil
+		end
+
+		local currentCamera = workspace.CurrentCamera
+
+		if currentCamera then
+			viewportConnection =
+				currentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(
+					refreshMobileButtons
+				)
+		end
+
+		refreshMobileButtons()
+	end
+
+	connectViewport()
+
+	cameraConnection =
+		workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(
+			connectViewport
+		)
+
+	----------------------------------------------------------------------------
+	-- MOBILE UI: JOYSTICK MOVEMENT LOGIC
+	----------------------------------------------------------------------------
+	local activeTouch = nil
+	local joystickVector = Vector2.zero
+
+	local function isTouchOverButton(screenPosition, button)
+		local pos = button.AbsolutePosition
+		local size = button.AbsoluteSize
+
+		return screenPosition.X >= pos.X
+			and screenPosition.X <= pos.X + size.X
+			and screenPosition.Y >= pos.Y
+			and screenPosition.Y <= pos.Y + size.Y
+	end
+
+	
+local function updateJoystick(screenPosition)
+
+	local center = joystickBase.AbsolutePosition
+		+ joystickBase.AbsoluteSize / 2
+
+	local rawDelta = Vector2.new(
+		screenPosition.X - center.X,
+		screenPosition.Y - center.Y
+	)
+
+	local radius = joystickBase.AbsoluteSize.X * 0.32
+
+	--------------------------------------------------
+	-- JOYSTICK VISUAL MOVEMENT
+	-- ให้ปุ่ม Knob เคลื่อนที่ได้ไม่เกินขอบวงกลม
+	--------------------------------------------------
+
+	local delta = rawDelta
+
+	if delta.Magnitude > radius then
+		delta = delta.Unit * radius
+	end
+
+	joystickKnob.Position = UDim2.fromOffset(
+		joystickBase.AbsoluteSize.X / 2 + delta.X,
+		joystickBase.AbsoluteSize.Y / 2 + delta.Y
+	)
+
+	joystickVector = Vector2.new(
+		delta.X / radius,
+		-delta.Y / radius
+	)
+
+	--------------------------------------------------
+	-- PUBG STYLE SPRINT
+	-- ลาก Joystick ขึ้นไปแตะปุ่ม SPRINT เพื่อวิ่ง
+	--------------------------------------------------
+
+	local IsOverSprint = isTouchOverButton(
+		screenPosition,
+		sprintBtn
+	)
+
+	-- ต้องลากไปข้างหน้า ไม่ใช่ลากไปด้านข้าง
+	local IsForwardDrag =
+		rawDelta.Y < -radius
+		and joystickVector.Y >= 0.8
+
+	-- ถ้าปุ่มกำลังทำหน้าที่ CRAFT หรือ ROTATE จะไม่สั่งวิ่ง
+	local IsCraftingTarget =
+		CurrentCraftingTarget
+		and CurrentCraftingTarget.Parent ~= nil
+
+	local IsPlacementRotate =
+		combatActive
+		and checkCombatTool() == "NeedItemPlacement"
+
+		--------------------------------------------------
+		-- PUBG STYLE SPRINT LOCK
+		--------------------------------------------------
+
+		if combatActive or IsCraftingTarget or IsPlacementRotate then
+
+			MobileJoystickSprint = false
+
+		elseif IsOverSprint and IsForwardDrag then
+
+			-- ลาก Joystick ไปแตะ Sprint เพื่อเริ่มวิ่ง
+			MobileJoystickSprint = true
+
+		elseif joystickVector.Y < 0.65 then
+
+			-- ดึง Joystick กลับหรือเปลี่ยนทิศทาง
+			MobileJoystickSprint = false
+
+		end
+
+		UpdateMobileSprint()
+
+	--------------------------------------------------
+	-- CHARACTER MOVEMENT
+	--------------------------------------------------
+
+	if humanoid and humanoid.Health > 0 then
+
+		local cam = workspace.CurrentCamera
+		if not cam then return end
+
+		local forward = Vector3.new(
+			cam.CFrame.LookVector.X,
+			0,
+			cam.CFrame.LookVector.Z
+		)
+
+		local right = Vector3.new(
+			cam.CFrame.RightVector.X,
+			0,
+			cam.CFrame.RightVector.Z
+		)
+
+		if forward.Magnitude > 0 then
+			forward = forward.Unit
+		end
+
+		if right.Magnitude > 0 then
+			right = right.Unit
+		end
+
+		local movement =
+			right * joystickVector.X
+			+ forward * joystickVector.Y
+
+		humanoid:Move(movement, false)
+	end
+end
+
+
+	local function resetJoystick()
+
+		activeTouch = nil
+		joystickVector = Vector2.zero
+
+		MobileJoystickSprint = false
+
+		joystickKnob.Position = UDim2.fromScale(0.5, 0.5)
+
+		if humanoid and humanoid.Health > 0 then
+			humanoid:Move(Vector3.zero, false)
+		end
+
+		UpdateMobileSprint()
+	end
+
+	joystickBase.InputBegan:Connect(function(input)
+		if input.UserInputType ~= Enum.UserInputType.Touch then
+			return
+		end
+
+		if activeTouch then return end
+
+		activeTouch = input
+		updateJoystick(Vector2.new(input.Position.X, input.Position.Y))
+	end)
+
+	UserInputService.InputChanged:Connect(function(input)
+		if input ~= activeTouch then return end
+		if input.UserInputType ~= Enum.UserInputType.Touch then
+			return
+		end
+
+		updateJoystick(Vector2.new(input.Position.X, input.Position.Y))
+	end)
+
+	UserInputService.InputEnded:Connect(function(input)
+		if input == activeTouch then
+			resetJoystick()
+		end
+	end)
+
+	----------------------------------------------------------------------------
+	-- MOBILE UI: JUMP LOGIC & ACTION CONNECTIONS
+	----------------------------------------------------------------------------
+	local mobileCraftPressed = false
+	local MobileSprintAction = "Sprint"
+
+	jumpBtn.Activated:Connect(function()
+		if not humanoid or humanoid.Health <= 0 then
+			return
+		end
+
+		if combatActive or isCrawling then
+			return
+		end
+
+		if humanoid:GetStateEnabled(Enum.HumanoidStateType.Jumping) then
+			humanoid.Jump = true
+		end
+	end)
+
+	punchBtn.Activated:Connect(function()
+
+		if TargetDrop and TargetDrop.Parent then
+
+			requestPickup()
+			return
+		end
+
+		doPunch()
+	end)
+	combatBtn.Visible = true
+
+	combatBtn.Activated:Connect(function()
+		doToggleCombat()
+	end)
+
+	--------------------------------------------------
+	-- SPRINT BUTTON
+	--------------------------------------------------
+
+	sprintBtn.InputBegan:Connect(function(input)
+
+		if input.UserInputType ~= Enum.UserInputType.Touch
+			and input.UserInputType ~= Enum.UserInputType.MouseButton1 then
+			return
+		end
+
+		-- CRAFT
+		if CurrentCraftingTarget and CurrentCraftingTarget.Parent then
+
+			mobileCraftPressed = true
+
+			if doObject(BoolCraft) then
+				BoolCraft = not BoolCraft
+			end
+
+			return
+		end
+
+		-- SPRINT / ROTATE
+		MobileSprintButtonHeld = true
+		UpdateMobileSprint()
+
+	end)
+
+	sprintBtn.InputEnded:Connect(function(input)
+
+		if input.UserInputType ~= Enum.UserInputType.Touch
+			and input.UserInputType ~= Enum.UserInputType.MouseButton1 then
+			return
+		end
+
+		if mobileCraftPressed then
+			mobileCraftPressed = false
+			return
+		end
+
+		MobileSprintButtonHeld = false
+		UpdateMobileSprint()
+
+	end)
+	
+	crouchBtn.Activated:Connect(doToggleCrawl)
+
+	----------------------------------------------------------------------------
+	-- MOBILE UI: BUTTON STATE RENDER LOOP
+	----------------------------------------------------------------------------
+
+	RunService.RenderStepped:Connect(function()
+		if not gui.Parent then return end
+
+		-- COMBAT BUTTON
+		if combatActive then
+			combatBtn.Text = "COMBAT ON"
+			combatBtn.BackgroundColor3 = COLOR_ON
+		else
+			combatBtn.Text = "COMBAT"
+			combatBtn.BackgroundColor3 = COLOR_OFF
+		end
+
+		-- CROUCH BUTTON
+		if isCrawling then
+			crouchBtn.Text = "STAND"
+			crouchBtn.BackgroundColor3 = COLOR_ON
+		else
+			crouchBtn.Text = "CROUCH"
+			crouchBtn.BackgroundColor3 = COLOR_OFF
+		end
+
+		-- ATTACK / PICKUP BUTTON
+		punchBtn.Visible = combatActive or (TargetDrop ~= nil)
+
+		if combatActive and TargetDrop and TargetDrop.Parent then
+			punchBtn.Text = "PICKUP"
+			punchBtn.BackgroundColor3 = Color3.fromRGB(0, 200, 100)
+		else
+			punchBtn.Text = "ATTACK"
+			punchBtn.BackgroundColor3 = COLOR_OFF
+		end
+
+		-- JUMP BUTTON
+		jumpBtn.Visible = not combatActive
+		jumpBtn.Text = "JUMP"
+
+		-- SPRINT / CRAFT / ROTATE BUTTON
+		local IsCraftingTarget =
+			CurrentCraftingTarget
+			and CurrentCraftingTarget.Parent ~= nil
+
+		local IsItemPlacement =
+			combatActive and checkCombatTool() == "NeedItemPlacement"
+
+		if IsCraftingTarget then
+			sprintBtn.Text = "CRAFT"
+			sprintBtn.BackgroundColor3 = Color3.fromRGB(0, 200, 100)
+
+		elseif IsItemPlacement then
+			sprintBtn.Text = "ROTATE"
+			sprintBtn.BackgroundColor3 = COLOR_ON
+
+		else
+			sprintBtn.Text = "SPRINT"
+			sprintBtn.BackgroundColor3 =
+				Running and COLOR_ON or COLOR_OFF
+		end
+	end)
+	
+end
+
+
+if UserInputService.TouchEnabled then
+	setupMobileControls()
+end
+
+--------------------------------------------------------------------------------
+-- 14. MOBILE CROSSHAIR
+--------------------------------------------------------------------------------
+
+
+local crosshairGui
+local crosshair
+
+local function createCrosshair()
+	if not UserInputService.TouchEnabled then return end
+
+	local playerGui = player:WaitForChild("PlayerGui")
+
+	if crosshairGui then
+		crosshairGui:Destroy()
+	end
+
+	crosshairGui = Instance.new("ScreenGui")
+	crosshairGui.Name = "MobileCrosshair"
+	crosshairGui.IgnoreGuiInset = true
+	crosshairGui.ResetOnSpawn = false
+	crosshairGui.DisplayOrder = 10
+	crosshairGui.Parent = playerGui
+
+	crosshair = Instance.new("Frame")
+	crosshair.Name = "Crosshair"
+	crosshair.AnchorPoint = Vector2.new(0.5, 0.5)
+	crosshair.Position = UDim2.fromScale(0.5, 0.5)
+	crosshair.Size = UDim2.fromOffset(4, 4)
+	crosshair.BackgroundColor3 = Color3.new(1, 1, 1)
+	crosshair.BorderSizePixel = 0
+	crosshair.Visible = false
+	crosshair.Parent = crosshairGui
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(1, 0)
+	corner.Parent = crosshair
+
+	local function makeLine(name, size, position)
+		local line = Instance.new("Frame")
+		line.Name = name
+		line.AnchorPoint = Vector2.new(0.5, 0.5)
+		line.Size = size
+		line.Position = position
+		line.BackgroundColor3 = Color3.new(1, 1, 1)
+		line.BorderSizePixel = 0
+		line.Parent = crosshair
+
+		return line
+	end
+
+	local gap = 5
+	local length = 7
+	local thickness = 2
+
+	makeLine("Top",
+		UDim2.fromOffset(thickness, length),
+		UDim2.fromOffset(0, -(gap + length / 2)))
+
+	makeLine("Bottom",
+		UDim2.fromOffset(thickness, length),
+		UDim2.fromOffset(0, gap + length / 2))
+
+	makeLine("Left",
+		UDim2.fromOffset(length, thickness),
+		UDim2.fromOffset(-(gap + length / 2), 0))
+
+	makeLine("Right",
+		UDim2.fromOffset(length, thickness),
+		UDim2.fromOffset(gap + length / 2, 0))
+end
+
+createCrosshair()
+
+local CROSSHAIR_NORMAL = Color3.fromRGB(255, 255, 255)
+local CROSSHAIR_PICKUP = Color3.fromRGB(0, 255, 100)
+
+local function updateCrosshairColor(IsTargetDrop)
+	if not crosshair then return end
+
+	crosshair.BackgroundColor3 =
+		IsTargetDrop and CROSSHAIR_PICKUP or CROSSHAIR_NORMAL
+
+	for _, Line in ipairs(crosshair:GetChildren()) do
+		if Line:IsA("Frame") then
+			Line.BackgroundColor3 =
+				IsTargetDrop and CROSSHAIR_PICKUP or CROSSHAIR_NORMAL
+		end
+	end
+end
+
+local CROSSHAIR_PLACEMENT = Color3.fromRGB(255, 200, 50)
+
+
+local function updatePlacementCrosshair()
+
+	if not combatActive then
+		CurrentPlacementTarget = nil
+		PlacementTargetHighlight.Adornee = nil
+		PlacementTargetHighlight.Enabled = false
+		return
+	end
+
+	if not placementMode then
+		CurrentPlacementTarget = nil
+		PlacementTargetHighlight.Adornee = nil
+		PlacementTargetHighlight.Enabled = false
+		return
+	end
+
+	local Target = getPlacementTarget()
+
+	CurrentPlacementTarget = Target
+
+	PlacementTargetHighlight.Adornee = Target
+	PlacementTargetHighlight.Enabled = Target ~= nil
+
+	if Target then
+		if crosshair then
+			crosshair.BackgroundColor3 = CROSSHAIR_PLACEMENT
+
+			for _, Line in ipairs(crosshair:GetChildren()) do
+				if Line:IsA("Frame") then
+					Line.BackgroundColor3 = CROSSHAIR_PLACEMENT
+				end
+			end
+		end
+	else
+		updateCrosshairColor(false)
+	end
+end
+
+
+updateCrosshairColor(false)
+
+-- ตรวจจับสิ่งที่เมาส์กำลังชี้
+
+local function updatePickupTarget()
+	if not character or not rootPart then
+		TargetDrop = nil
+		setDropHighlight(nil)
+		updateCrosshairColor(false)
+		return
+	end
+
+	local Target = nil
+	local CurrentCamera = workspace.CurrentCamera
+
+	if not CurrentCamera then return end
+
+	if isTouchDevice then
+		if not combatActive then
+			TargetDrop = nil
+			setDropHighlight(nil)
+			updateCrosshairColor(false)
+			return
+		end
+
+		local Viewport = CurrentCamera.ViewportSize
+
+		local Ray = CurrentCamera:ViewportPointToRay(
+			Viewport.X / 2,
+			Viewport.Y / 2
+		)
+
+		local Params = RaycastParams.new()
+		Params.FilterType = Enum.RaycastFilterType.Exclude
+
+		local IgnoreList = {character}
+
+		if LocalPreview then
+			table.insert(IgnoreList, LocalPreview)
+		end
+
+		Params.FilterDescendantsInstances = IgnoreList
+
+		local Result = workspace:Raycast(
+			Ray.Origin,
+			Ray.Direction * 100,
+			Params
+		)
+
+		if Result then
+			Target = Result.Instance
+		end
+	else
+		Target = mouse.Target
+	end
+
+	local Drop = getDropModel(Target)
+
+	if not Drop then
+		TargetDrop = nil
+		setDropHighlight(nil)
+		updateCrosshairColor(false)
+		return
+	end
+
+	local Distance = getDropDistance(Drop)
+
+	local IsSharedDrop =
+		typeof(Drop:GetAttribute("SharedDropId")) == "string"
+
+	local MaxDistance = IsSharedDrop
+		and (PICKUP_DISTANCE + 3)
+		or PICKUP_DISTANCE
+
+	if Distance > MaxDistance then
+
+		TargetDrop = nil
+
+		setDropHighlight(nil)
+
+		updateCrosshairColor(false)
+
+		return
+	end
+	
+	--------------------------------------------------
+	-- CHECK SHARED PICKUP PENDING
+	--------------------------------------------------
+
+	local SharedDropId = Drop:GetAttribute("SharedDropId")
+
+	if typeof(SharedDropId) == "string"
+		and PendingSharedPickups[SharedDropId] then
+
+		TargetDrop = nil
+
+		setDropHighlight(nil)
+
+		updateCrosshairColor(false)
+
+		return
+	end
+	
+	-- จุดที่ขาดไป: กำหนด Drop ที่สามารถเก็บได้
+	TargetDrop = Drop
+	setDropHighlight(Drop)
+	updateCrosshairColor(true)
+end
+
+RunService.RenderStepped:Connect(function()
+	updatePickupTarget()
+	updatePlacementCrosshair()
+end)
+
+--------------------------------------------------------------------------------
+-- 15. SPRINT ANIMATION EVENT LISTENERS
+--------------------------------------------------------------------------------
+humanoid = humanoid -- Keep character variable managed by onCharacterAdded
+
+local function connectRunningEvent()
+	if not humanoid then return end
+
+	humanoid.Running:Connect(function(speed)
+		if not RAnimation or not humanoid then return end
+
+		if speed >= 10 and Running and not isCrawling and not combatActive then
+			if not RAnimation.IsPlaying then
+				RAnimation:Play(RunNumber)
+			end
+
+			humanoid.WalkSpeed = RUNNING_SPEED
+
+		elseif RAnimation.IsPlaying and (
+			not Running
+				or speed < 10
+				or isCrawling
+				or combatActive
+			) then
+			RAnimation:Stop(3.5)
+		end
+	end)
+
+	humanoid.Changed:Connect(function()
+		if humanoid.Jump and RAnimation and RAnimation.IsPlaying then
+			Handler(false)
+			RAnimation:Stop()
+		end
+	end)
+end
+
+local function setupSprintEvents()
+	connectRunningEvent()
+end
+
+if humanoid then
+	setupSprintEvents()
+end
+
+player.CharacterAdded:Connect(function(newCharacter)
+	task.defer(function()
+		if humanoid and humanoid.Parent == newCharacter then
+			setupSprintEvents()
+		end
+	end)
+end)
+
+--------------------------------------------------------------------------------
+-- 16. COMBAT REMOTE LISTENERS
+--------------------------------------------------------------------------------
+
+
+
+-- ==================================================
+-- COMBAT REMOTE LISTENER
+-- ==================================================
+
+
+CombatRemote.OnClientEvent:Connect(function(
+	Message,
+	Other,
+	Other2,
+	Other3,
+	Other4,
+	Other5
+)
+
+	--------------------------------------------------
+	-- SERVER APPROVED PLACEMENT SPAWN
+	--------------------------------------------------
+
+	if Message == "PlacementSpawn" then
+		createLocalPlacedItem(
+			Other,
+			Other2,
+			Other3,
+			Other4
+		)
+		return
+	end
+	
+	--------------------------------------------------
+	-- REMOVE PLACED ITEM FROM ALL CLIENTS
+	--------------------------------------------------
+
+	if Message == "PlacementRemove" then
+
+		removeLocalPlacedItem(Other)
+
+		return
+	end
+
+	--------------------------------------------------
+	-- SERVER PLACEMENT CHECK RESULT
+	--------------------------------------------------
+
+	if Message == "PlacementCheckResult" then
+
+		local Sequence = Other
+		local Success = Other2
+		local Reason = Other3
+		local CheckedCFrame = Other4
+
+		-- ป้องกันผลตอบกลับเก่ามาทับตำแหน่งใหม่
+		if Sequence ~= LatestPlacementCheckSequence then
+			return
+		end
+
+		PendingPlacementCheckSequence = nil
+		PendingPlacementCheckCFrame = nil
+
+		ServerCheckedCFrame = CheckedCFrame
+		ServerCheckedTime = os.clock()
+
+		ServerPlacementValid = Success == true
+
+		if ServerPlacementValid
+			and typeof(CheckedCFrame) == "CFrame" then
+
+			ServerApprovedCFrame = CheckedCFrame
+			ServerApprovedSequence = Sequence
+			ServerApprovedTime = os.clock()
+
+		else
+
+			ServerApprovedCFrame = nil
+			ServerApprovedSequence = nil
+
+			if Reason then
+				warn(
+					"[PLACEMENT CHECK]",
+					"Success:", Success,
+					"Reason:", Reason,
+					"Sequence:", Sequence
+				)
+			end
+		end
+
+		-- เปลี่ยนสี Preview ตามผลตรวจล่าสุด
+		updatePreviewColor(
+			LocalPlacementValid
+				and CurrentPlacementCFrame ~= nil
+				and isServerPlacementApproved(CurrentPlacementCFrame)
+		)
+
+		return
+	end
+
+	--------------------------------------------------
+	-- FINAL PLACE RESULT
+	--------------------------------------------------
+
+	if Message == "PlacementPlaced" then
+
+		local Success = Other2
+		local Reason = Other3
+
+		if Success == true then
+
+			-- ล้าง Approval เดิม
+			-- ต้องตรวจตำแหน่งใหม่ก่อนวางชิ้นถัดไป
+			ServerPlacementValid = false
+			ServerApprovedCFrame = nil
+			ServerApprovedSequence = nil
+
+			PendingPlacementCheckSequence = nil
+			PendingPlacementCheckCFrame = nil
+
+			ServerCheckedCFrame = nil
+			ServerCheckedTime = 0
+
+			LocalPlacementValid = false
+
+			updatePreviewColor(false)
+
+			print("วาง Placement สำเร็จ")
+
+		else
+
+			PlacementRequestCooldown = false
+
+			ServerPlacementValid = false
+			ServerApprovedCFrame = nil
+			ServerApprovedSequence = nil
+
+			PendingPlacementCheckSequence = nil
+			PendingPlacementCheckCFrame = nil
+
+			ServerCheckedCFrame = nil
+			ServerCheckedTime = 0
+
+			LatestPlacementCheckSequence += 1
+			PlacementCheckSequence = LatestPlacementCheckSequence
+
+			warn(
+				"Server ปฏิเสธการวาง Placement:",
+				Reason
+			)
+
+			updatePreviewColor(false)
+		end
+
+		return
+	end
+
+	--------------------------------------------------
+	-- EXISTING COMBAT SYSTEM
+	--------------------------------------------------
+
+	if Message == "ItemPlacement" then
+		return
+	end
+
+	if Message ~= "Combat" then
+		return
+	end
+
+	combatActive = Other
+
+	if combatActive then
+		StopRunning()
+	end
+
+	if crosshair then
+		crosshair.Visible = Other and isTouchDevice
+	end
+
+	updateJump()
+
+	if Other then
+
+		shiftlock(true)
+
+		local ToolState = checkCombatTool()
+		local ToolInChar = getEquippedTool()
+
+		if ToolState == "NeedItemPlacement" then
+
+			stopCombatAnimations()
+			stopToolAnimations()
+
+			setAim(true)
+			startPlacement()
+			syncCombatToolState()
+
+			return
+
+		elseif ToolState == "CanAttack" then
+
+			stopPlacement()
+			stopCombatAnimations()
+
+			if ToolInChar then
+				playToolHold(ToolInChar)
+			else
+				stopToolAnimations()
+
+				if trIdle and not trIdle.IsPlaying then
+					trIdle:Play(0.2)
+				end
+			end
+
+		elseif ToolState == "NoTool" then
+
+			stopPlacement()
+			stopToolAnimations()
+
+			if trIdle and not trIdle.IsPlaying then
+				trIdle:Play(0.2)
+			end
+		end
+
+		setAim(true)
+
+	else
+
+		stopPlacement()
+		stopCombatAnimations()
+
+		local HeldTool = getEquippedTool()
+
+		if HeldTool and HeldTool:GetAttribute("Tool") ~= "Item" then
+			playToolHold(HeldTool)
+		end
+
+		shiftlock(false)
+	end
+end)
+
+-- ขอ Placement ที่มีอยู่แล้วจาก Server สำหรับผู้เล่นที่เพิ่งเข้าเกม
+CombatRemote:FireServer("RequestPlacementSync")
