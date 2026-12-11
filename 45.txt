@@ -1,0 +1,1574 @@
+-- Portal
+-- Locate ReplicatedStorage.Portal
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ViewportWindow = require(ReplicatedStorage.ViewportWindow)
+local TerrainIllusion = require(ReplicatedStorage:WaitForChild("TerrainIllusion"))
+local Helpers = require(ReplicatedStorage.Utility.Helpers)
+local Llama = require(ReplicatedStorage.Packages.Llama)
+local Class = require(ReplicatedStorage.Utility.Class)
+local Maid = require(ReplicatedStorage.Utility.Maid)
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local PhysicsService = game:GetService("PhysicsService")
+
+local DUPLICATE_CHARACTER = true
+local Y_SPIN = CFrame.fromEulerAnglesYXZ(0, math.pi, 0)
+
+-- Class
+
+local Portal = Class("Portal", ViewportWindow)
+
+function Portal:__init(world, surfaceGui)
+	ViewportWindow.__init(self, surfaceGui)
+
+	self.linked = nil
+	self.prevHRP = nil
+	self.prevHRPPosition = nil
+
+	self.characterSteppers = {}
+	self.hole = self:_createPhysicsHole(20, 20, 5)
+
+	local portalPart = self:GetPart()
+	self.originalPortalLocalTransparency = portalPart.LocalTransparencyModifier
+	self.originalSkyboxVisible = self.skyboxFrame.Visible
+	self.terrainIllusion = nil
+	local worldCollider = self:_createCollider()
+
+	local worldCopy, worldMatches = Helpers.cloneMatch(world)
+	self.filteredMatches = Llama.Dictionary.filter(worldMatches, function(value, key)
+		return key:IsA("BasePart") and not key.Anchored
+	end)
+
+	self.characterCollider = self:_createCollider(0)
+	self.characterCollider.Parent = portalPart.Parent
+
+	worldCopy.Parent = self.worldRoot
+	worldCollider.Parent = portalPart.Parent
+	portalPart.CanCollide = false
+
+	self.maid = Maid.new()
+
+	self.maid:Mark(self.hole)
+	self.maid:Mark(worldCollider)
+	self.maid:Mark(self.characterCollider)
+end
+
+function Portal.FromPart(world, part, normalId)
+	local surfaceGui = Instance.new("SurfaceGui")
+	surfaceGui.Face = normalId
+	surfaceGui.CanvasSize = Vector2.new(1024, 1024)
+	surfaceGui.SizingMode = Enum.SurfaceGuiSizingMode.FixedSize
+	surfaceGui.Adornee = part
+	surfaceGui.ClipsDescendants = true
+	surfaceGui.ResetOnSpawn = false
+	surfaceGui.Parent = Players.LocalPlayer.PlayerGui
+
+	return Portal.new(world, surfaceGui)
+end
+
+-- Private
+
+function Portal:_weldToWindow(offset, size)
+	local part = Instance.new("Part")
+	part.Transparency = 1
+	part.Massless = true
+	part.Size = size
+
+	local motor = Instance.new("Motor6D")
+	motor.C0 = offset
+	motor.Part0 = self:GetPart()
+	motor.Part1 = part
+	motor.Parent = part
+
+	return part
+end
+
+function Portal:_createPhysicsHole(width, height, depth)
+	local hole = Instance.new("Model")
+	local _, surfaceSize = self:GetSurface()
+
+	-- top
+	self:_weldToWindow(
+		CFrame.new(0, (surfaceSize.Y + height) / 2, depth / 2),
+		Vector3.new(surfaceSize.X, height, surfaceSize.Z + depth)
+	).Parent = hole
+
+	-- bottom
+	self:_weldToWindow(
+		CFrame.new(0, -(surfaceSize.Y + height) / 2, depth / 2),
+		Vector3.new(surfaceSize.X, height, surfaceSize.Z + depth)
+	).Parent = hole
+
+	-- right
+	self:_weldToWindow(
+		CFrame.new((surfaceSize.X + width) / 2, 0, depth / 2),
+		Vector3.new(width, height * 2 + surfaceSize.Y, surfaceSize.Z + depth)
+	).Parent = hole
+
+	-- left
+	self:_weldToWindow(
+		CFrame.new(-(surfaceSize.X + width) / 2, 0, depth / 2),
+		Vector3.new(width, height * 2 + surfaceSize.Y, surfaceSize.Z + depth)
+	).Parent = hole
+
+	-- backing
+	self:_weldToWindow(
+		CFrame.new(0, 0, depth + 0.6),
+		Vector3.new(width * 2 + surfaceSize.X, height * 2 + surfaceSize.Y, 1)
+	).Parent = hole
+
+	return hole
+end
+
+function Portal:_createCollider(collisionGroupId)
+	local part = self:GetPart()
+
+	local collider = part:Clone()
+	collider:ClearAllChildren()
+	collider.Name = part.Name .. "Collider"
+	collider.Massless = true
+	collider.Anchored = false
+	collider.CanCollide = true
+	collider.CanTouch = false
+	collider.Transparency = 1
+
+	if collisionGroupId then
+		collider.CollisionGroupId = collisionGroupId
+	end
+
+	local motor = Instance.new("Motor6D")
+	motor.Part0 = part
+	motor.Part1 = collider
+	motor.Parent = collider
+
+	return collider
+end
+
+--------------------------------------------------
+-- REAL TERRAIN PREVIEW HELPERS
+--------------------------------------------------
+
+function Portal:_clearTerrainIllusion()
+	if self.terrainIllusion then
+		self.terrainIllusion:Destroy()
+		self.terrainIllusion = nil
+	end
+end
+
+function Portal:_restorePortalPreview()
+	self:_clearTerrainIllusion()
+
+	local portalPart = self:GetPart()
+	if portalPart then
+		portalPart.LocalTransparencyModifier =
+			self.originalPortalLocalTransparency or 0
+	end
+
+	if self.skyboxFrame then
+		self.skyboxFrame.Visible = self.originalSkyboxVisible ~= false
+	end
+end
+
+function Portal:_isInFrontOf(wasTouching, depth, hrp)
+	if not hrp then
+		local character = Players.LocalPlayer.Character
+		hrp = character and character:FindFirstChild("HumanoidRootPart")
+	end
+
+	if hrp then
+		local surfaceCF, surfaceSize = self:GetSurface()
+
+		local boundCF = surfaceCF * CFrame.new(0, 0, -depth / 2)
+		local boundSize = Vector3.new(surfaceSize.X, surfaceSize.Y, depth)
+
+		if wasTouching then
+			boundCF = boundCF * CFrame.new(0, 0, surfaceSize.Z)
+			boundSize = boundSize + Vector3.new(0, 0, surfaceSize.Z)
+		end
+
+		local overlap = OverlapParams.new()
+		overlap.FilterType = Enum.RaycastFilterType.Whitelist
+		overlap.FilterDescendantsInstances = {hrp}
+
+		return (#workspace:GetPartBoundsInBox(boundCF, boundSize, overlap) > 0)
+	end
+
+	return false
+end
+
+function Portal:_teleport(hrp, humanoid)
+	local camera = workspace.CurrentCamera
+
+	local fromSurface = self:GetSurface()
+	local toSurface = self.linked:GetSurface()
+	toSurface = toSurface * Y_SPIN
+
+	hrp.CFrame = toSurface * fromSurface:ToObjectSpace(hrp.CFrame)
+	hrp.Velocity = toSurface:VectorToWorldSpace(fromSurface:VectorToObjectSpace(hrp.Velocity))
+	hrp.RotVelocity = toSurface:VectorToWorldSpace(fromSurface:VectorToObjectSpace(hrp.RotVelocity))
+
+	humanoid:Move(toSurface:VectorToWorldSpace(fromSurface:VectorToObjectSpace(humanoid.MoveDirection)))
+
+	camera.Focus = toSurface * fromSurface:ToObjectSpace(camera.Focus)
+	camera.CFrame = toSurface * fromSurface:ToObjectSpace(camera.CFrame)
+end
+
+-- Public
+
+function Portal:Link(otherPortal)
+	self:_restorePortalPreview()
+	self.linked = otherPortal
+end
+
+function Portal:GetLinked()
+	return self.linked
+end
+
+function Portal:GetCameraPassThrough()
+	local portalPart = self:GetPart()
+	local camera = workspace.CurrentCamera
+
+	local result = Helpers.raycast(workspace, camera.Focus.Position, (camera.CFrame.Position - camera.Focus.Position), {
+		FilterType = Enum.RaycastFilterType.Whitelist,
+		Instances = {portalPart},
+	})
+
+	if result and result.Normal:Dot(portalPart.CFrame.ZVector) <= -0.999 then
+		local fromSurface = self:GetSurface()
+		local toSurface = self.linked:GetSurface()
+		toSurface = toSurface * Y_SPIN
+
+		local newCFrame = toSurface * fromSurface:ToObjectSpace(camera.CFrame)
+		local newFocus =  toSurface * fromSurface:ToObjectSpace(camera.Focus)
+
+		return true, newCFrame, newFocus
+	end
+
+	return false
+end
+
+function Portal:AttemptTeleport()
+	local success = false
+
+	local character = Players.LocalPlayer.Character
+	local humanoid = character and character:FindFirstChild("Humanoid")
+	local hrp = humanoid and humanoid.RootPart
+
+	if hrp and hrp == self.prevHRP then
+		local portalPart = self:GetPart()
+		local result = Helpers.raycast(workspace, self.prevHRPPosition, (hrp.Position - self.prevHRPPosition), {
+			FilterType = Enum.RaycastFilterType.Whitelist,
+			Instances = {portalPart},
+		})
+
+		if result and result.Normal:Dot(portalPart.CFrame.ZVector) <= -0.999 then
+			self:_teleport(hrp, humanoid)
+			success = true
+		end
+	end
+
+	self.prevHRP = hrp
+	self.prevHRPPosition = hrp and hrp.Position
+
+	return success
+end
+
+function Portal:Render()
+	local portalPart = self:GetPart()
+	local camera = workspace.CurrentCamera
+
+	if not self.linked or not camera then
+		self.surfaceGui.Enabled = false
+		self:_restorePortalPreview()
+		return
+	end
+
+	local mySurfaceCF = self:GetSurface()
+	local linkedSurfaceCF, linkedSurfaceSize = self.linked:GetSurface()
+
+	-- Match ViewportWindow.Render: the portal is visible from the negative-Z side.
+	local cameraLocal = mySurfaceCF:PointToObjectSpace(camera.CFrame.Position)
+	if cameraLocal.Z > 0 then
+		self.surfaceGui.Enabled = false
+		self:_restorePortalPreview()
+		return
+	end
+
+	self.surfaceGui.Enabled = true
+
+	-- Open the portal surface so actual Workspace.Terrain can be seen behind it.
+	if portalPart then
+		portalPart.LocalTransparencyModifier = 1
+	end
+	self.skyboxFrame.Visible = false
+	self.worldFrame.BackgroundTransparency = 1
+
+	local newSurfaceCF = linkedSurfaceCF * Y_SPIN
+	local newCameraCF = newSurfaceCF * mySurfaceCF:ToObjectSpace(camera.CFrame)
+
+	-- Keep the original ViewportFrame rendering for Parts and Models.
+	ViewportWindow.Render(self, newCameraCF, newSurfaceCF, linkedSurfaceSize)
+
+	-- Terrain cannot render inside a ViewportFrame. Copy its voxel data into
+	-- the real client Workspace.Terrain on the viewing side of this portal.
+	if not self.terrainIllusion then
+		self.terrainIllusion = TerrainIllusion.new()
+	end
+
+	self.terrainIllusion:Update(mySurfaceCF, linkedSurfaceCF)
+end
+
+function Portal:SetTouching(enabled)
+	self.hole.Parent = enabled and self.characterCollider or nil
+	self.characterCollider.CanCollide = not enabled
+end
+
+function Portal:PhysicsStep(wasTouching)
+	if self.linked then
+		if self:_isInFrontOf(wasTouching, 5) then
+			wasTouching = true
+		else
+			wasTouching = false
+		end
+
+		for real, copy in pairs(self.filteredMatches) do
+			copy.CFrame = real.CFrame
+		end
+	end
+
+	return wasTouching
+end
+
+function Portal:WatchCharacter(character)
+	local function refresh()
+		local characterCopy, characterMatches = Helpers.cloneMatch(character)
+		local filteredMatches = Llama.Dictionary.filter(characterMatches, function(value, key)
+			return key:IsA("BasePart")
+		end)
+
+		if characterCopy:FindFirstChild("Humanoid") then
+			characterCopy.Humanoid.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+		end
+
+		for real, copy in pairs(filteredMatches) do
+			copy.Anchored = true
+			copy.CollisionGroupId = PhysicsService:GetCollisionGroupId("NoCollision")
+		end
+
+		return characterCopy, filteredMatches
+	end
+
+	local cleanup = Maid.new()
+	local characterCopy, filteredMatches = refresh()
+	local characterCopy2, filteredMatches2 = refresh()
+
+	characterCopy.Parent = self.worldFrame
+
+	self.characterSteppers[character] = function()
+		if self.linked and filteredMatches then
+			local portalPart = self:GetPart()
+			local surfaceCF, surfaceSize = self:GetSurface()
+
+			local foundSet = {}
+			if character.PrimaryPart and self:_isInFrontOf(false, 5, character.PrimaryPart) then
+				local overlap = OverlapParams.new()
+				overlap.FilterType = Enum.RaycastFilterType.Whitelist
+				overlap.FilterDescendantsInstances = {character}
+				overlap.CollisionGroup = "Characters"
+
+				local foundList = workspace:GetPartBoundsInBox(portalPart.CFrame, portalPart.Size, overlap)
+				foundSet = Llama.Set.fromList(foundList)
+			end
+
+			local fromSurface = self:GetSurface()
+			local toSurface = self.linked:GetSurface()
+			toSurface = toSurface * Y_SPIN
+
+			local visibleWorld = {}
+
+			for real, copy in pairs(filteredMatches) do
+				if foundSet[real] then
+					copy.CFrame = toSurface * fromSurface:ToObjectSpace(real.CFrame)
+
+					local worldMatch = filteredMatches2[real]
+					if DUPLICATE_CHARACTER and worldMatch then
+						worldMatch.CFrame = toSurface * fromSurface:ToObjectSpace(real.CFrame)
+						visibleWorld[real] = true
+					end
+				else
+					copy.CFrame = real.CFrame
+				end
+			end
+
+			if next(visibleWorld) then
+				for real, copy in pairs(filteredMatches2) do
+					if visibleWorld[real] then
+						copy.LocalTransparencyModifier = real.LocalTransparencyModifier
+					else
+						copy.LocalTransparencyModifier = 1
+					end
+				end
+				characterCopy2.Parent = workspace.FakeCharacters
+			else
+				characterCopy2.Parent = nil
+			end
+		end
+	end
+
+	self.characterSteppers[character]()
+
+	cleanup:Mark(function()
+		self.characterSteppers[character] = nil
+	end)
+
+	cleanup:Mark(character.DescendantAdded:Connect(function(instance)
+		if not instance:IsA("BasePart") then return end
+		characterCopy:Destroy()
+		characterCopy, filteredMatches = refresh()
+		characterCopy2, filteredMatches2 = refresh()
+		characterCopy.Parent = self.worldFrame
+	end))
+
+	cleanup:Mark(character.DescendantRemoving:Connect(function(instance)
+		if not instance:IsA("BasePart") then return end
+		characterCopy:Destroy()
+		characterCopy, filteredMatches = refresh()
+		characterCopy2, filteredMatches2 = refresh()
+
+		if filteredMatches[instance] then
+			filteredMatches[instance]:Destroy()
+			filteredMatches[instance] = nil
+		end
+
+		if filteredMatches2[instance] then
+			filteredMatches2[instance]:Destroy()
+			filteredMatches2[instance] = nil
+		end
+
+		characterCopy.Parent = self.worldFrame
+	end))
+
+	cleanup:Mark(function()
+		characterCopy:Destroy()
+	end)
+
+	return cleanup
+end
+
+function Portal:StepCharacters()
+	for character, stepper in pairs(self.characterSteppers) do
+		stepper()
+	end
+end
+
+function Portal:Destroy()
+	self.surfaceGui.Enabled = false
+	self:_restorePortalPreview()
+	self.maid:Sweep()
+end
+
+--
+
+return Portal
+
+
+--------------------------------------------------
+-- PortalManager
+-- ReplicatedStorage.PortalManager
+-- Client Only
+--------------------------------------------------
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Portal = require(ReplicatedStorage:WaitForChild("Portal"))
+
+local PortalManager = {}
+
+--------------------------------------------------
+-- SETTINGS
+--------------------------------------------------
+
+local DEFAULT_WORLD = workspace:WaitForChild("World")
+
+local portals = {}
+local portalByPart = {}
+local pairsList = {}
+local watchers = {}
+
+local prevCamCF
+local prevCamFocus
+
+local camera = workspace.CurrentCamera
+
+--------------------------------------------------
+-- CHARACTER WATCHING
+--------------------------------------------------
+
+local function watchCharacter(character)
+
+	for _, portal in ipairs(portals) do
+
+		watchers[portal] = watchers[portal] or {}
+
+		if not watchers[portal][character] then
+			watchers[portal][character] =
+				portal:WatchCharacter(character)
+		end
+
+	end
+
+end
+
+local function removeCharacter(character)
+
+	for _, portal in ipairs(portals) do
+
+		local list = watchers[portal]
+
+		if list and list[character] then
+			list[character]:Sweep()
+			list[character] = nil
+		end
+
+	end
+
+end
+
+local function addPortalWatcher(portal)
+
+	watchers[portal] = {}
+
+	for _, player in ipairs(Players:GetPlayers()) do
+
+		if player.Character then
+			watchers[portal][player.Character] =
+				portal:WatchCharacter(player.Character)
+		end
+
+	end
+
+end
+
+
+--------------------------------------------------
+-- PORTAL GUI LAYOUT ORDER
+--------------------------------------------------
+
+local function FixPortalLayout(portal)
+
+	if not portal then
+		return
+	end
+
+	local surfaceGui = portal.surfaceGui
+
+	if not surfaceGui then
+		return
+	end
+
+	-- ป้องกัน GUI แสดงทับผิดลำดับ
+	surfaceGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+	-- จัดลำดับ GUI ภายใน
+	for _, descendant in ipairs(surfaceGui:GetDescendants()) do
+
+		if descendant:IsA("GuiObject") then
+
+			descendant.ZIndex = math.clamp(
+				descendant.ZIndex,
+				1,
+				100
+			)
+
+		end
+
+	end
+
+end
+
+
+--------------------------------------------------
+-- CREATE PORTAL
+--------------------------------------------------
+
+local function createPortal(part, world, face)
+
+	assert(part and part:IsA("BasePart"), "Portal must be a BasePart")
+
+	if portalByPart[part] then
+		return portalByPart[part]
+	end
+
+	local portal = Portal.FromPart(
+		world or DEFAULT_WORLD,
+		part,
+		face or Enum.NormalId.Front
+	)
+	
+	FixPortalLayout(portal)
+
+	portalByPart[part] = portal
+
+	table.insert(portals, portal)
+
+	addPortalWatcher(portal)
+
+	return portal
+end
+
+--------------------------------------------------
+-- REMOVE PORTAL
+--------------------------------------------------
+
+local function removeFromArray(array, value)
+
+	local index = table.find(array, value)
+
+	if index then
+		table.remove(array, index)
+	end
+
+end
+
+local function unlinkPair(portal)
+
+	for i = #pairsList, 1, -1 do
+
+		local pair = pairsList[i]
+
+		if pair.a == portal or pair.b == portal then
+
+			pair.a.linked = nil
+			pair.b.linked = nil
+
+			table.remove(pairsList, i)
+
+		end
+
+	end
+
+end
+
+function PortalManager.DestroyPortal(part)
+
+	local portal = portalByPart[part]
+
+	if not portal then
+		return false
+	end
+
+	unlinkPair(portal)
+
+	local list = watchers[portal]
+
+	if list then
+		for character, cleanup in pairs(list) do
+			cleanup:Sweep()
+		end
+	end
+
+	watchers[portal] = nil
+
+	portal:Destroy()
+
+	if portal.surfaceGui then
+		portal.surfaceGui:Destroy()
+	end
+
+	portalByPart[part] = nil
+
+	removeFromArray(portals, portal)
+
+	return true
+end
+
+--------------------------------------------------
+-- LINK PORTALS
+--------------------------------------------------
+
+function PortalManager.SinksTo(partA, partB, world, faceA, faceB)
+
+	assert(partA ~= partB, "Cannot link a portal to itself")
+
+	local portalA = createPortal(partA, world, faceA)
+	local portalB = createPortal(partB, world, faceB)
+
+	unlinkPair(portalA)
+	unlinkPair(portalB)
+
+	portalA:Link(portalB)
+	portalB:Link(portalA)
+
+	local pair = {
+		a = portalA,
+		b = portalB,
+
+		side = portalA,
+
+		touchingA = false,
+		touchingB = false,
+	}
+
+	table.insert(pairsList, pair)
+
+	return portalA, portalB
+end
+
+-- Alternative name
+PortalManager.LinkTo = PortalManager.SinksTo
+
+--------------------------------------------------
+-- GET PORTAL
+--------------------------------------------------
+
+function PortalManager.GetPortal(part)
+	return portalByPart[part]
+end
+
+--------------------------------------------------
+-- DESTROY ALL
+--------------------------------------------------
+
+function PortalManager.DestroyAll()
+
+	local parts = {}
+
+	for part in pairs(portalByPart) do
+		table.insert(parts, part)
+	end
+
+	for _, part in ipairs(parts) do
+		PortalManager.DestroyPortal(part)
+	end
+
+end
+
+--------------------------------------------------
+-- PLAYER EVENTS
+--------------------------------------------------
+
+local function setupPlayer(player)
+
+	player.CharacterAdded:Connect(function(character)
+		watchCharacter(character)
+	end)
+
+	player.CharacterRemoving:Connect(function(character)
+		removeCharacter(character)
+	end)
+
+	if player.Character then
+		watchCharacter(player.Character)
+	end
+
+end
+
+for _, player in ipairs(Players:GetPlayers()) do
+	setupPlayer(player)
+end
+
+Players.PlayerAdded:Connect(setupPlayer)
+
+Players.PlayerRemoving:Connect(function(player)
+	if player.Character then
+		removeCharacter(player.Character)
+	end
+end)
+
+--------------------------------------------------
+-- CAMERA RESTORE
+--------------------------------------------------
+
+RunService:BindToRenderStep(
+	"PortalManager_BeforeInput",
+	Enum.RenderPriority.Input.Value - 1,
+	function()
+
+		camera = workspace.CurrentCamera
+
+		if camera and prevCamCF and prevCamFocus then
+			camera.CFrame = prevCamCF
+			camera.Focus = prevCamFocus
+		end
+
+	end
+)
+
+--------------------------------------------------
+-- RENDER LOOP
+--------------------------------------------------
+
+RunService:BindToRenderStep(
+	"PortalManager_Render",
+	Enum.RenderPriority.Camera.Value + 1,
+	function()
+
+		camera = workspace.CurrentCamera
+
+		if not camera then
+			return
+		end
+
+		for _, pair in ipairs(pairsList) do
+
+			local successA = pair.a:AttemptTeleport()
+			local successB = pair.b:AttemptTeleport()
+
+			if pair.side == pair.a and successA then
+				pair.side = pair.b
+
+			elseif pair.side == pair.b and successB then
+				pair.side = pair.a
+			end
+
+		end
+
+		prevCamCF = camera.CFrame
+		prevCamFocus = camera.Focus
+
+		--------------------------------------------------
+		-- CAMERA PASS THROUGH
+		--------------------------------------------------
+
+		for _, portal in ipairs(portals) do
+
+			if not portal.linked then
+				continue
+			end
+
+			local surfaceCF = portal:GetSurface()
+			local lp = surfaceCF:PointToObjectSpace(
+				prevCamCF.Position
+			)
+
+			if lp.Z < 0.15 then
+				continue
+			end
+
+			local success, cframe, focus =
+				portal:GetCameraPassThrough()
+
+			if success then
+
+				camera.CFrame = cframe
+				camera.Focus = focus
+
+				break
+			end
+
+		end
+
+		--------------------------------------------------
+		-- CHARACTER + PORTAL RENDER
+		--------------------------------------------------
+
+		for _, portal in ipairs(portals) do
+
+			portal:StepCharacters()
+			portal:Render()
+
+		end
+
+	end
+)
+
+--------------------------------------------------
+-- PHYSICS
+--------------------------------------------------
+
+RunService.Heartbeat:Connect(function()
+
+	for _, pair in ipairs(pairsList) do
+
+		pair.touchingA = pair.a:PhysicsStep(pair.touchingA)
+		pair.touchingB = pair.b:PhysicsStep(pair.touchingB)
+
+		local touching = pair.touchingA or pair.touchingB
+
+		pair.a:SetTouching(touching)
+		pair.b:SetTouching(touching)
+
+	end
+
+end)
+
+--------------------------------------------------
+-- RETURN
+--------------------------------------------------
+
+return PortalManager
+
+-- ViewportWindow
+-- Locate ReplicatedStorage.ViewportWindow
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Helpers = require(ReplicatedStorage.Utility.Helpers)
+local Class = require(ReplicatedStorage.Utility.Class)
+
+local Lighting = game:GetService("Lighting")
+
+local VEC_XZ = Vector3.new(1, 0, 1)
+local VEC_YZ = Vector3.new(0, 1, 1)
+local Y_SPIN = CFrame.fromEulerAnglesXYZ(0, math.pi, 0)
+
+local FLIP_X = CFrame.new(0, 0, 0, 1, 0, 0, 0, -1, 0, 0, 0, 1)
+local SIDE_CFRAME = FLIP_X * CFrame.fromEulerAnglesXYZ(math.pi, math.pi, 0)
+local TOP_CFRAME = FLIP_X * CFrame.fromEulerAnglesXYZ(math.pi, math.pi/2, 0)
+local BOTTOM_CFRAME = FLIP_X * CFrame.fromEulerAnglesXYZ(math.pi, -math.pi/2, 0)
+
+local SIDES = {
+	["SkyboxBk"] = Enum.NormalId.Back,
+	["SkyboxFt"] = Enum.NormalId.Front,
+	["SkyboxLf"] = Enum.NormalId.Left,
+	["SkyboxRt"] = Enum.NormalId.Right
+}
+
+-- Class
+
+local ViewportWindow = Class("ViewportWindow")
+
+function ViewportWindow:__init(surfaceGui)
+	self.surfaceGui = surfaceGui
+
+	self.camera = Instance.new("Camera")
+	self.camera.Parent = surfaceGui
+
+	self.worldFrame = self:_createVPF("WorldFrame", 2)
+	self.skyboxFrame = self:_createVPF("SkyboxFrame", 1)
+
+	self.worldRoot = Instance.new("WorldModel")
+	self.worldRoot.Parent = self.worldFrame
+end
+
+-- Private
+
+function ViewportWindow:_createVPF(name, zindex)
+	local vpf = Instance.new("ViewportFrame")
+	vpf.LightColor = Color3.new(0, 0, 0)
+	vpf.Size = UDim2.new(1, 0, 1, 0)
+	vpf.Position = UDim2.new(0, 0, 0, 0)
+	vpf.AnchorPoint = Vector2.new(0, 0)
+	vpf.BackgroundTransparency = 1
+	vpf.LightDirection = -Lighting:GetSunDirection()
+	vpf.Ambient = Lighting.Ambient
+	vpf.Name = name
+	vpf.ZIndex = zindex
+	vpf.CurrentCamera = self.camera
+	vpf.Parent = self.surfaceGui
+
+	return vpf
+end
+
+function ViewportWindow:_refreshVisibility(cameraCFrame, surfaceCFrame, surfaceSize, marginOfError)
+	local aabbCF, aabbSize = Helpers.getAABB({
+		surfaceCFrame * Vector3.new(-surfaceSize.X / 2 + marginOfError, surfaceSize.Y / 2 - marginOfError, -marginOfError),
+		surfaceCFrame * Vector3.new(surfaceSize.X / 2 - marginOfError, surfaceSize.Y / 2 - marginOfError, -marginOfError),
+		surfaceCFrame * Vector3.new(surfaceSize.X / 2 - marginOfError, -surfaceSize.Y / 2 + marginOfError, -marginOfError),
+		surfaceCFrame* Vector3.new(-surfaceSize.X / 2 + marginOfError, -surfaceSize.Y / 2 + marginOfError, -marginOfError),
+		cameraCFrame.Position,
+	})
+
+	-- region3 is more performant tmk over newer API which allows rotation (which we don't need)
+	-- local overlap = self.worldRoot:GetPartBoundsInBox(aabbCF, aabbSize)
+	local overlap = self.worldRoot:FindPartsInRegion3(Region3.new(
+		aabbCF.Position + aabbSize / 2,
+		aabbCF.Position - aabbSize / 2
+		), nil, math.huge)
+
+	local overlapped = {}
+	for _, part in pairs(overlap) do
+		part.LocalTransparencyModifier = 1
+		overlapped[part] = true
+	end
+
+	for _, instance in pairs(self.worldRoot:GetDescendants()) do
+		if instance:IsA("BasePart") and not overlapped[instance] then
+			instance.LocalTransparencyModifier = 0
+		end
+	end
+end
+
+-- Public
+
+function ViewportWindow:AddSkybox(skybox)
+	self.skyboxFrame:ClearAllChildren()
+
+	local model = Instance.new("Model")
+
+	local side = Instance.new("Part")
+	side.Anchored = true
+	side.CanCollide = false
+	side.CanTouch = false
+	side.Transparency = 1
+	side.Size = Vector3.new(1, 1, 1)
+
+	local mesh = Instance.new("BlockMesh")
+	mesh.Scale = Vector3.new(10000, 10000, 10000)
+	mesh.Parent = side
+
+	local top = side:Clone()
+	local bottom = side:Clone()
+
+	for property, enum in pairs(SIDES) do
+		local decal = Instance.new("Decal")
+		decal.Texture = skybox[property]
+		decal.Face = enum
+		decal.Parent = side
+	end
+
+	local decalTop = Instance.new("Decal")
+	decalTop.Texture = skybox.SkyboxUp
+	decalTop.Face = Enum.NormalId.Top
+	decalTop.Parent = top
+
+	local decalBottom = Instance.new("Decal")
+	decalBottom.Texture = skybox.SkyboxDn
+	decalBottom.Face = Enum.NormalId.Bottom
+	decalBottom.Parent = bottom
+
+	side.CFrame = SIDE_CFRAME
+	top.CFrame = TOP_CFRAME
+	bottom.CFrame = BOTTOM_CFRAME
+
+	side.Parent = model
+	top.Parent = model
+	bottom.Parent = model
+
+	model.Name = "SkyboxModel"
+	model.Parent = self.skyboxFrame
+end
+
+function ViewportWindow:GetWorldFrame()
+	return self.worldFrame
+end
+
+function ViewportWindow:GetWorldRoot()
+	return self.worldRoot
+end
+
+function ViewportWindow:GetPart()
+	return self.surfaceGui.Adornee
+end
+
+function ViewportWindow:GetSurface()
+	local part = self.surfaceGui.Adornee
+
+	local v = -Vector3.FromNormalId(self.surfaceGui.Face)
+	local u = Vector3.new(v.y, math.abs(v.x + v.z), 0)
+	local lcf = CFrame.fromMatrix(Vector3.new(), u:Cross(v), u, v)
+	local cf = part.CFrame * CFrame.new(-v * part.Size/2) * lcf
+
+	return cf, Vector3.new(
+		math.abs(lcf.XVector:Dot(part.Size)),
+		math.abs(lcf.YVector:Dot(part.Size)),
+		math.abs(lcf.ZVector:Dot(part.Size))
+	)
+end
+
+function ViewportWindow:Render(cameraCFrame, surfaceCFrame, surfaceSize)
+	local camera = workspace.CurrentCamera
+
+	cameraCFrame = cameraCFrame or camera.CFrame
+	if not (surfaceCFrame and surfaceSize) then
+		surfaceCFrame, surfaceSize = self:GetSurface()
+	end
+
+	if surfaceCFrame:PointToObjectSpace(cameraCFrame.Position).Z > 0 then
+		return
+	end 
+
+	local xCross = surfaceCFrame.YVector:Cross(cameraCFrame.ZVector)
+	local xVector = xCross:Dot(xCross) > 0 and xCross.Unit or cameraCFrame.XVector
+	local levelCameraCFrame = CFrame.fromMatrix(cameraCFrame.Position, xVector, surfaceCFrame.YVector)
+
+	local tc = surfaceCFrame * Vector3.new(0, surfaceSize.y/2, 0)
+	local bc = surfaceCFrame * Vector3.new(0, -surfaceSize.y/2, 0)
+	local cstc = levelCameraCFrame:PointToObjectSpace(tc)
+	local csbc = levelCameraCFrame:PointToObjectSpace(bc)
+
+	local tv = (cstc * VEC_YZ).Unit
+	local bv = (csbc * VEC_YZ).Unit
+	local alpha = math.sign(tv.y) * math.acos(-tv.z)
+	local beta = math.sign(bv.y) * math.acos(-bv.z)
+
+	local fovH = 2 * math.tan(math.rad(camera.FieldOfView / 2))
+	local surfaceFovH = math.tan(alpha) - math.tan(beta)
+	local fovRatio = surfaceFovH / fovH
+
+	local dv = surfaceCFrame:VectorToObjectSpace(surfaceCFrame.Position - cameraCFrame.Position)
+	local dvXZ = (dv * VEC_XZ).Unit
+	local dvXY = dv * VEC_YZ
+
+	local dvx = -dvXZ.z
+	local camXZ = (surfaceCFrame:VectorToObjectSpace(cameraCFrame.LookVector) * VEC_XZ).Unit
+	local scale = camXZ:Dot(dvXZ) / dvx
+	local tanArcCos = math.sqrt(1 - dvx*dvx) / dvx
+
+	local w, h = 1, 1
+	if self.surfaceGui.SizingMode == Enum.SurfaceGuiSizingMode.FixedSize then
+		h = surfaceSize.x / surfaceSize.y
+	end
+
+	local dx = math.sign(dv.x*dv.z) * tanArcCos
+	local dy = dvXY.y / dvXY.z * h
+	local d = math.abs(scale * fovRatio * h)
+
+	local newCFrame = (surfaceCFrame - surfaceCFrame.Position) * Y_SPIN
+		* CFrame.new(0, 0, 0, w, 0, 0, 0, h, 0, dx, dy, d)
+
+	local max = 0
+	local components = {newCFrame:GetComponents()}
+	for i = 1, #components do
+		max = math.max(max, math.abs(components[i]))
+	end
+
+	for i = 1, #components do
+		components[i] = components[i] / max
+	end
+
+	local scaledCFrame = CFrame.new(unpack(components)) + cameraCFrame.Position
+
+	self.camera.FieldOfView = camera.FieldOfView
+	self.camera.CFrame = scaledCFrame
+
+	-- this eats performance!
+	-- self:_refreshVisibility(cameraCFrame, surfaceCFrame, surfaceSize, 0.001)
+end
+
+--
+
+return ViewportWindow
+
+--------------------------------------------------
+-- TerrainIllusion
+-- Locate : ReplicatedStorage.TerrainIllusion
+--
+-- Creates a REAL Workspace.Terrain voxel copy on the
+-- viewing side of a portal. It does not create Parts.
+-- The destination voxels are resampled into the source
+-- portal's world-space voxel grid.
+--------------------------------------------------
+
+local Workspace = game:GetService("Workspace")
+local Terrain = Workspace.Terrain
+local Y_SPIN = CFrame.fromEulerAnglesYXZ(0, math.pi, 0)
+
+local TerrainIllusion = {}
+TerrainIllusion.__index = TerrainIllusion
+
+--------------------------------------------------
+-- SETTINGS
+--------------------------------------------------
+local RESOLUTION = 4
+
+local RADIUS = 64
+local BELOW = 64
+local ABOVE = 64
+local DEPTH = 96
+local NEAR_CLIP = 1
+
+local MAX_VOXELS = 500_000
+local REBUILD_INTERVAL = 3
+
+local POSITION_EPSILON = 2
+local ANGLE_EPSILON = 0.015
+
+local CHANNELS = {
+	"SolidMaterial",
+	"SolidOccupancy",
+	"LiquidOccupancy",
+}
+
+-- Multiple portals must not own overlapping target regions.
+local ACTIVE = {}
+
+--------------------------------------------------
+-- REGION HELPERS
+--------------------------------------------------
+
+local function getRegionMin(region)
+	return region.CFrame.Position - region.Size / 2
+end
+
+local function getVoxelSize(region)
+	return Vector3.new(
+		math.floor(region.Size.X / RESOLUTION + 0.5),
+		math.floor(region.Size.Y / RESOLUTION + 0.5),
+		math.floor(region.Size.Z / RESOLUTION + 0.5)
+	)
+end
+
+local function makeOrientedRegion(surfaceCF, zMin, zMax)
+	local minPoint = Vector3.new(math.huge, math.huge, math.huge)
+	local maxPoint = Vector3.new(-math.huge, -math.huge, -math.huge)
+
+	for _, x in ipairs({-RADIUS, RADIUS}) do
+		for _, y in ipairs({-BELOW, ABOVE}) do
+			for _, z in ipairs({zMin, zMax}) do
+				local p = surfaceCF:PointToWorldSpace(Vector3.new(x, y, z))
+				minPoint = Vector3.new(
+					math.min(minPoint.X, p.X),
+					math.min(minPoint.Y, p.Y),
+					math.min(minPoint.Z, p.Z)
+				)
+				maxPoint = Vector3.new(
+					math.max(maxPoint.X, p.X),
+					math.max(maxPoint.Y, p.Y),
+					math.max(maxPoint.Z, p.Z)
+				)
+			end
+		end
+	end
+
+	return Region3.new(minPoint, maxPoint):ExpandToGrid(RESOLUTION)
+end
+
+local function regionsOverlap(a, b)
+	local aMin = getRegionMin(a)
+	local aMax = aMin + a.Size
+	local bMin = getRegionMin(b)
+	local bMax = bMin + b.Size
+
+	return aMin.X < bMax.X and aMax.X > bMin.X
+		and aMin.Y < bMax.Y and aMax.Y > bMin.Y
+		and aMin.Z < bMax.Z and aMax.Z > bMin.Z
+end
+
+local function voxelCount(size)
+	return size.X * size.Y * size.Z
+end
+
+--------------------------------------------------
+-- CHANNEL HELPERS
+--------------------------------------------------
+
+local function create3D(size)
+	local result = table.create(size.X)
+	for x = 1, size.X do
+		result[x] = table.create(size.Y)
+		for y = 1, size.Y do
+			result[x][y] = table.create(size.Z)
+		end
+	end
+	return result
+end
+
+local function cloneChannel(source, size)
+	local result = create3D(size)
+	for x = 1, size.X do
+		for y = 1, size.Y do
+			for z = 1, size.Z do
+				result[x][y][z] = source[x][y][z]
+			end
+		end
+	end
+	return result
+end
+
+local function cloneChannels(source, size)
+	return {
+		SolidMaterial = cloneChannel(source.SolidMaterial, size),
+		SolidOccupancy = cloneChannel(source.SolidOccupancy, size),
+		LiquidOccupancy = cloneChannel(source.LiquidOccupancy, size),
+	}
+end
+
+local function readChannels(region)
+	return Terrain:ReadVoxelChannels(region, RESOLUTION, CHANNELS)
+end
+
+local function isCFrameDifferent(a, b)
+	if not a or not b then
+		return true
+	end
+
+	local delta = a:ToObjectSpace(b)
+	local _, angle = delta:ToAxisAngle()
+
+	return delta.Position.Magnitude > POSITION_EPSILON
+		or math.abs(angle) > ANGLE_EPSILON
+end
+
+--------------------------------------------------
+-- CONSTRUCTOR
+--------------------------------------------------
+
+function TerrainIllusion.new()
+	return setmetatable({
+		destroyed = false,
+		busy = false,
+		backupRegion = nil,
+		backupChannels = nil,
+		lastSourceSurface = nil,
+		lastDestinationSurface = nil,
+		lastBuildAttempt = 0,
+	}, TerrainIllusion)
+end
+
+--------------------------------------------------
+-- RESTORE ORIGINAL TERRAIN
+--------------------------------------------------
+
+function TerrainIllusion:_restore()
+	local region = self.backupRegion
+	local channels = self.backupChannels
+
+	if not region or not channels then
+		return true
+	end
+
+	local success, err = pcall(function()
+		Terrain:WriteVoxelChannels(region, RESOLUTION, channels)
+	end)
+
+	if not success then
+		warn("[TerrainIllusion] Failed to restore original Terrain:", err)
+		return false
+	end
+
+	self.backupRegion = nil
+	self.backupChannels = nil
+	ACTIVE[self] = nil
+	return true
+end
+
+--------------------------------------------------
+-- BUILD REAL VOXEL COPY
+--------------------------------------------------
+
+function TerrainIllusion:_build(sourceSurfaceCF, destinationSurfaceCF)
+	if self.destroyed then
+		return
+	end
+
+	-- Remove this portal's previous copy before rebuilding.
+	if not self:_restore() then
+		return
+	end
+
+	if self.destroyed then
+		return
+	end
+
+	-- Destination terrain is on the negative-Z side of the linked surface.
+	local destinationReadRegion = makeOrientedRegion(
+		destinationSurfaceCF,
+		-DEPTH,
+		-NEAR_CLIP
+	)
+
+	-- The illusion is placed on the positive-Z side of the source surface.
+	local outputRegion = makeOrientedRegion(
+		sourceSurfaceCF,
+		NEAR_CLIP,
+		DEPTH
+	)
+
+	local sourceSize = getVoxelSize(destinationReadRegion)
+	local outputSize = getVoxelSize(outputRegion)
+
+	if voxelCount(sourceSize) > MAX_VOXELS
+		or voxelCount(outputSize) > MAX_VOXELS then
+		warn("[TerrainIllusion] Terrain region exceeds voxel safety limit")
+		return
+	end
+
+	-- Prevent two portal previews from overwriting each other's backups.
+	for owner, activeRegion in pairs(ACTIVE) do
+		if owner ~= self and (
+			regionsOverlap(outputRegion, activeRegion)
+				or regionsOverlap(destinationReadRegion, activeRegion)
+			) then
+			warn("[TerrainIllusion] Preview skipped because its source or target overlaps another portal preview")
+			return
+		end
+	end
+
+	local sourceData = readChannels(destinationReadRegion)
+	if self.destroyed then
+		return
+	end
+
+	-- Save original target Terrain before any write.
+	local backup = readChannels(outputRegion)
+	if self.destroyed then
+		return
+	end
+
+	local outputData = cloneChannels(backup, outputSize)
+
+	local destinationMin = getRegionMin(destinationReadRegion)
+	local outputMin = getRegionMin(outputRegion)
+	local destinationMax = destinationMin + destinationReadRegion.Size
+
+	-- Maps positions in the source world into the linked destination world.
+	-- This is the inverse of the portal view transform.
+	local sourceToDestination =
+		destinationSurfaceCF * Y_SPIN * sourceSurfaceCF:Inverse()
+
+	local mappedCount = 0
+
+	for x = 1, outputSize.X do
+		if self.destroyed then
+			return
+		end
+
+		for y = 1, outputSize.Y do
+			for z = 1, outputSize.Z do
+				local sourceWorldPosition = Vector3.new(
+					outputMin.X + (x - 0.5) * RESOLUTION,
+					outputMin.Y + (y - 0.5) * RESOLUTION,
+					outputMin.Z + (z - 0.5) * RESOLUTION
+				)
+
+				local destinationWorldPosition =
+					sourceToDestination:PointToWorldSpace(sourceWorldPosition)
+
+				local destinationLocalPosition =
+					destinationSurfaceCF:PointToObjectSpace(destinationWorldPosition)
+
+				-- Limit the copy to the destination volume behind its portal.
+				local insidePortalVolume =
+					math.abs(destinationLocalPosition.X) <= RADIUS
+					and destinationLocalPosition.Y >= -BELOW
+					and destinationLocalPosition.Y <= ABOVE
+					and destinationLocalPosition.Z <= -NEAR_CLIP
+					and destinationLocalPosition.Z >= -DEPTH
+
+				if insidePortalVolume
+					and destinationWorldPosition.X >= destinationMin.X
+					and destinationWorldPosition.Y >= destinationMin.Y
+					and destinationWorldPosition.Z >= destinationMin.Z
+					and destinationWorldPosition.X < destinationMax.X
+					and destinationWorldPosition.Y < destinationMax.Y
+					and destinationWorldPosition.Z < destinationMax.Z then
+
+					local sx = math.floor(
+						(destinationWorldPosition.X - destinationMin.X) / RESOLUTION
+					) + 1
+					local sy = math.floor(
+						(destinationWorldPosition.Y - destinationMin.Y) / RESOLUTION
+					) + 1
+					local sz = math.floor(
+						(destinationWorldPosition.Z - destinationMin.Z) / RESOLUTION
+					) + 1
+
+					if sx >= 1 and sx <= sourceSize.X
+						and sy >= 1 and sy <= sourceSize.Y
+						and sz >= 1 and sz <= sourceSize.Z then
+
+						outputData.SolidMaterial[x][y][z] =
+							sourceData.SolidMaterial[sx][sy][sz]
+						outputData.SolidOccupancy[x][y][z] =
+							sourceData.SolidOccupancy[sx][sy][sz]
+						outputData.LiquidOccupancy[x][y][z] =
+							sourceData.LiquidOccupancy[sx][sy][sz]
+
+						mappedCount += 1
+					end
+				end
+			end
+		end
+	end
+
+	if self.destroyed or mappedCount == 0 then
+		return
+	end
+
+	-- Store backup before writing so Destroy() can restore the region.
+	self.backupRegion = outputRegion
+	self.backupChannels = {
+		SolidMaterial = backup.SolidMaterial,
+		SolidOccupancy = backup.SolidOccupancy,
+		LiquidOccupancy = backup.LiquidOccupancy,
+	}
+	ACTIVE[self] = outputRegion
+
+	local success, err = pcall(function()
+		Terrain:WriteVoxelChannels(outputRegion, RESOLUTION, outputData)
+	end)
+
+	if not success then
+		self:_restore()
+		error("WriteVoxelChannels failed: " .. tostring(err))
+	end
+
+	-- A portal may have been destroyed while the Terrain write was running.
+	if self.destroyed then
+		self:_restore()
+		return
+	end
+
+	self.lastSourceSurface = sourceSurfaceCF
+	self.lastDestinationSurface = destinationSurfaceCF
+
+	print("[TerrainIllusion] Real Terrain copied:", mappedCount, "voxels")
+end
+
+--------------------------------------------------
+-- UPDATE
+--------------------------------------------------
+
+function TerrainIllusion:Update(sourceSurfaceCF, destinationSurfaceCF)
+	if self.destroyed or self.busy then
+		return
+	end
+
+	if not sourceSurfaceCF or not destinationSurfaceCF then
+		return
+	end
+
+	local changed = isCFrameDifferent(self.lastSourceSurface, sourceSurfaceCF)
+		or isCFrameDifferent(self.lastDestinationSurface, destinationSurfaceCF)
+
+	if not changed then
+		return
+	end
+
+	local now = os.clock()
+	if now - self.lastBuildAttempt < REBUILD_INTERVAL then
+		return
+	end
+
+	self.lastBuildAttempt = now
+	self.busy = true
+
+	task.spawn(function()
+		local success, err = pcall(function()
+			self:_build(sourceSurfaceCF, destinationSurfaceCF)
+		end)
+
+		if not success and not self.destroyed then
+			warn("[TerrainIllusion] Build error:", err)
+		end
+
+		if self.destroyed then
+			self:_restore()
+		end
+
+		self.busy = false
+	end)
+end
+
+--------------------------------------------------
+-- DESTROY
+--------------------------------------------------
+
+function TerrainIllusion:Destroy()
+	if self.destroyed then
+		return
+	end
+
+	self.destroyed = true
+
+	-- If a build is in progress, its task restores after it exits.
+	if not self.busy then
+		self:_restore()
+	end
+end
+
+return TerrainIllusion
